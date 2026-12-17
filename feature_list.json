@@ -1,0 +1,57 @@
+{
+  "project": "factory-api",
+  "last_updated": "2026-10-18",
+  "sprint": 2,
+  "note": "Initial sprint tracker; superseded by GitHub Issues and PRs after Sprint 2.",
+  "features": [
+    {
+      "id": "FC-01",
+      "area": "auth",
+      "title": "JWT HS256 login, registration, and refresh token rotation",
+      "status": "done",
+      "sprint": 1
+    },
+    {
+      "id": "FC-02",
+      "area": "catalog",
+      "title": "Public course catalog with filters, editions, and Markdown preview lessons",
+      "status": "done",
+      "sprint": 1
+    },
+    {
+      "id": "FC-03",
+      "area": "billing",
+      "title": "Checkout with single payment and 3-installment +5% plan in int64 cents",
+      "status": "done",
+      "sprint": 2
+    },
+    {
+      "id": "FC-04",
+      "area": "billing",
+      "title": "Discount coupons validation and admin CRUD",
+      "status": "in_progress",
+      "sprint": 2
+    },
+    {
+      "id": "FC-05",
+      "area": "learning",
+      "title": "Lesson progress tracking and UTF-8 HTML/text certificates",
+      "status": "in_progress",
+      "sprint": 2
+    },
+    {
+      "id": "FC-06",
+      "area": "support",
+      "title": "Support tickets, staff replies, and transactional notifications outbox",
+      "status": "todo",
+      "sprint": 3
+    },
+    {
+      "id": "FC-07",
+      "area": "invoicing",
+      "title": "Refactor legacy sequential invoicer into billing package",
+      "status": "todo",
+      "sprint": 4
+    }
+  ]
+}

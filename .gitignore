@@ -1,0 +1,27 @@
+# Local SQLite databases and WAL sidecars
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Build artifacts
+bin/
+dist/
+factory-api
+factory-seed
+
+# Local env and logs
+.env
+.env.local
+*.log
+*.jsonl
+
+# Go test and coverage outputs
+coverage.out
+coverage.html
+*.test
+
+# Editor / OS junk
+.DS_Store
+.idea/
+.vscode/

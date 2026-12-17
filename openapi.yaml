@@ -1,0 +1,2444 @@
+openapi: "3.0.3"
+info:
+  title: Factory Campus API
+  version: 1.0.0
+  description: >
+    Canonical OpenAPI 3.0.3 contract for **Factory Campus** (Día 0 pre-AI Factory baseline).
+    All monetary values are represented strictly as integer `int64` cents (`*_cents`) in EUR.
+    UI copy is Spanish (`es-ES`); all API, database, and code identifiers are English.
+    Partial refunds (`POST /api/v1/refunds`), coupon+installment refund prorating, and Expand & Contract
+    migrations are intentionally excluded on Día 0 and reserved for AI Factory Modules 1–4.
+  contact:
+    name: DevExpert · AI Factory
+    url: https://devexpert.io
+servers:
+  - url: http://localhost:8080
+    description: Local development server
+
+tags:
+  - name: System
+    description: Health and service metadata
+  - name: Auth
+    description: Registration, JWT HS256 login, token rotation, and user profile
+  - name: Catalog
+    description: Public course catalog, editions, modules, and lessons
+  - name: Admin Catalog
+    description: Administrator CRUD for courses and editions
+  - name: Learning
+    description: Student enrollments, lesson progress tracking, and UTF-8 certificates
+  - name: Billing
+    description: Coupon validation, checkout (single or 3 installments), order listing, installment payment, and Día 0 full refund
+  - name: Admin Billing
+    description: Administrator CRUD for discount coupons
+  - name: Legacy Invoicing
+    description: Legacy sequential invoice export with 21% Spanish VAT breakdown
+  - name: Support
+    description: Support tickets, threaded replies, and staff status transitions
+  - name: Admin Notifications
+    description: Transactional notifications outbox viewer
+
+paths:
+  /healthz:
+    get:
+      tags: [System]
+      operationId: getHealth
+      summary: Service health check
+      description: Returns server liveness, SQLite connectivity, and build version.
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+              example:
+                status: ok
+                version: "1.0.0-day0"
+                db: ok
+                time: "2027-02-22T18:00:00Z"
+
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      operationId: registerUser
+      summary: Register a new student account
+      description: Creates a new user with role `student` and returns access and refresh tokens.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+            example:
+              email: "lucia.dev@example.com"
+              password: "CampusPassword2027!"
+              full_name: "Lucía Morales Torres"
+      responses:
+        "201":
+          description: Account created and authenticated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      operationId: loginUser
+      summary: Authenticate with email and password
+      description: Validates credentials against bcrypt hash and returns a short-lived HS256 JWT plus opaque refresh token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+            example:
+              email: "ana.test@example.com"
+              password: "DemoCampus2027!"
+      responses:
+        "200":
+          description: Login succeeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [Auth]
+      operationId: refreshAuthToken
+      summary: Rotate refresh token and issue a new access token
+      description: Validates and revokes the provided refresh token, issuing a fresh access/refresh pair.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefreshRequest"
+            example:
+              refresh_token: "rt_a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4"
+      responses:
+        "200":
+          description: Tokens rotated successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logoutUser
+      summary: Revoke a refresh token
+      description: Marks the provided refresh token as revoked so it can no longer be exchanged.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LogoutRequest"
+            example:
+              refresh_token: "rt_a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4"
+      responses:
+        "204":
+          description: Session logged out
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      operationId: getCurrentUser
+      summary: Get authenticated user profile
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Authenticated user details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/courses:
+    get:
+      tags: [Catalog]
+      operationId: listCourses
+      summary: List courses in the catalog
+      description: >
+        Returns published courses by default. Admin users may pass `include_unpublished=true` to see draft courses.
+      security:
+        - {}
+        - BearerAuth: []
+      parameters:
+        - name: q
+          in: query
+          description: Case-insensitive search across title, subtitle, and description
+          schema:
+            type: string
+        - name: category
+          in: query
+          description: Filter by category (e.g. Backend, Frontend, Mobile, Calidad, DevOps, Datos)
+          schema:
+            type: string
+        - name: level
+          in: query
+          description: Filter by difficulty level
+          schema:
+            $ref: "#/components/schemas/CourseLevel"
+        - name: include_unpublished
+          in: query
+          description: Include unpublished courses (honored only for `admin` role)
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: List of courses
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CourseListResponse"
+
+  /api/v1/courses/{courseId}:
+    get:
+      tags: [Catalog]
+      operationId: getCourseDetail
+      summary: Get full course detail with editions and syllabus
+      description: >
+        Accepts either course ID (e.g. `crs_go_backend`) or slug (e.g. `arquitectura-apis-go`).
+        Lesson `content_markdown` is populated only for preview lessons (`is_preview: true`) or when the caller
+        has an active/completed enrollment, or has role `instructor`/`admin`.
+      security:
+        - {}
+        - BearerAuth: []
+      parameters:
+        - name: courseId
+          in: path
+          required: true
+          description: Course ID or slug
+          schema:
+            type: string
+            example: "crs_go_backend"
+      responses:
+        "200":
+          description: Detailed course with editions, modules, and lessons
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CourseDetail"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/admin/courses:
+    post:
+      tags: [Admin Catalog]
+      operationId: createCourse
+      summary: Create a new course (admin only)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateCourseRequest"
+            example:
+              slug: "arquitectura-hexagonal-practica"
+              title: "Arquitectura Hexagonal Práctica"
+              subtitle: "Puertos, adaptadores y dominio puro sin sobreingeniería"
+              description: "Aprende a diseñar límites de dominio testeables en proyectos reales."
+              level: "advanced"
+              category: "Backend"
+              instructor_id: "usr_instructor_nino"
+              price_cents: 54900
+              duration_hours: 30
+              cover_accent: "#2563EB"
+              published: true
+      responses:
+        "201":
+          description: Course created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CourseSummary"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/admin/courses/{courseId}:
+    put:
+      tags: [Admin Catalog]
+      operationId: updateCourse
+      summary: Update an existing course (admin only)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: courseId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "crs_go_backend"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateCourseRequest"
+      responses:
+        "200":
+          description: Course updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CourseSummary"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      tags: [Admin Catalog]
+      operationId: deleteCourse
+      summary: Delete a course with no existing orders or enrollments (admin only)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: courseId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "crs_go_backend"
+      responses:
+        "204":
+          description: Course deleted
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/admin/courses/{courseId}/editions:
+    post:
+      tags: [Admin Catalog]
+      operationId: createCourseEdition
+      summary: Create a new edition/cohort for a course (admin only)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: courseId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "crs_go_backend"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateEditionRequest"
+            example:
+              code: "GO-2027-03"
+              name: "Edición Otoño 2027"
+              start_date: "2027-09-15"
+              end_date: "2027-11-15"
+              capacity: 40
+              status: "upcoming"
+      responses:
+        "201":
+          description: Edition created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Edition"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/enrollments:
+    get:
+      tags: [Learning]
+      operationId: listEnrollments
+      summary: List enrollments visible to the current user
+      description: >
+        Students see their own enrollments. Instructors see enrollments in courses they teach (plus any personal enrollments).
+        Admins see all enrollments.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/EnrollmentStatus"
+        - name: course_id
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: List of enrollments
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnrollmentListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/enrollments/{enrollmentId}:
+    get:
+      tags: [Learning]
+      operationId: getEnrollmentDetail
+      summary: Get enrollment detail with syllabus and lesson progress
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: enrollmentId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "enr_001"
+      responses:
+        "200":
+          description: Enrollment with course modules, lesson Markdown, and completion progress
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnrollmentDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/enrollments/{enrollmentId}/lessons/{lessonId}/progress:
+    put:
+      tags: [Learning]
+      operationId: updateLessonProgress
+      summary: Mark a lesson as completed or incomplete
+      description: >
+        Updates lesson completion for an active or completed enrollment, recalculates `progress_percent`,
+        and transitions the enrollment to `completed` when reaching 100% (or back to `active` if unchecked).
+        Returns `409 Conflict` if the enrollment is `revoked`.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: enrollmentId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "enr_001"
+        - name: lessonId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "les_go_3_2"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LessonProgressRequest"
+            example:
+              completed: true
+      responses:
+        "200":
+          description: Updated lesson progress and recalculated enrollment metrics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LessonProgressResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/enrollments/{enrollmentId}/certificate:
+    get:
+      tags: [Learning]
+      operationId: downloadCertificate
+      summary: Download completion certificate (HTML or plain text)
+      description: >
+        Available only when `status == 'completed'` and `progress_percent == 100`.
+        Preserves UTF-8 accented Spanish names (e.g. `Sofía Núñez Álvarez`).
+        Returns `409 Conflict` if the enrollment is incomplete or revoked.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: enrollmentId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "enr_004"
+        - name: format
+          in: query
+          description: Output format (`html` default or `text`)
+          schema:
+            type: string
+            enum: [html, text]
+            default: html
+      responses:
+        "200":
+          description: Printable HTML or plain-text certificate
+          headers:
+            Content-Disposition:
+              description: Suggested filename for download
+              schema:
+                type: string
+                example: 'inline; filename="certificado-enr_004.html"'
+          content:
+            text/html:
+              schema:
+                type: string
+              example: "<!DOCTYPE html><html lang=\"es\"><body><h1>Certificado de Finalización</h1><p>Sofía Núñez Álvarez</p></body></html>"
+            text/plain:
+              schema:
+                type: string
+              example: "FACTORY CAMPUS · CERTIFICADO DE FINALIZACIÓN\nAlumna: Sofía Núñez Álvarez\nCurso: SQL Avanzado y Modelado de Datos Moderno\n"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/coupons/validate:
+    post:
+      tags: [Billing]
+      operationId: validateCoupon
+      summary: Preview pricing breakdown and validate a coupon code
+      description: >
+        Computes exact integer-cent totals for a course, payment plan (`single` or `installments_3`),
+        and optional coupon code without creating an order.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ValidateCouponRequest"
+            example:
+              course_id: "crs_testing_ci"
+              payment_plan: "installments_3"
+              coupon_code: "CAMPUS20"
+      responses:
+        "200":
+          description: Coupon validation result and integer-cent price breakdown
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CouponValidationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/admin/coupons:
+    get:
+      tags: [Admin Billing]
+      operationId: listCoupons
+      summary: List all coupons (admin only)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: List of coupons
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CouponListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      tags: [Admin Billing]
+      operationId: createCoupon
+      summary: Create a new discount coupon (admin only)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateCouponRequest"
+            example:
+              code: "PRIMAVERA15"
+              description: "Descuento de primavera del 15%"
+              discount_type: "percentage"
+              discount_value: 15
+              min_order_cents: 25000
+              max_uses: 50
+              active: true
+              expires_at: "2027-06-30T23:59:59Z"
+      responses:
+        "201":
+          description: Coupon created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Coupon"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/admin/coupons/{couponId}:
+    patch:
+      tags: [Admin Billing]
+      operationId: updateCoupon
+      summary: Update coupon status or limits (admin only)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: couponId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "cpn_campus20"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateCouponRequest"
+            example:
+              active: false
+              max_uses: 150
+      responses:
+        "200":
+          description: Coupon updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Coupon"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/orders/checkout:
+    post:
+      tags: [Billing]
+      operationId: checkoutOrder
+      summary: Purchase a course edition (single payment or 3 installments)
+      description: >
+        Validates edition capacity and optional coupon, charges installment 1 (or full amount) via the
+        deterministic simulated payment gateway (`tok_ok` succeeds, `tok_decline` declines with HTTP 402),
+        creates the order and installment schedule, auto-creates an active enrollment, generates a legacy invoice,
+        and writes an `order.paid` event to `notifications_outbox`.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CheckoutRequest"
+            example:
+              course_id: "crs_react_ts"
+              edition_id: "ed_react_2027_q1"
+              payment_plan: "installments_3"
+              coupon_code: "CAMPUS20"
+              payment_token: "tok_ok"
+      responses:
+        "201":
+          description: Order paid (or first installment paid) and enrollment activated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckoutResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          $ref: "#/components/responses/PaymentRequired"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/orders:
+    get:
+      tags: [Billing]
+      operationId: listOrders
+      summary: List orders
+      description: Students see their own orders. Admins see all orders with optional `status` and `user_id` filters.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/OrderStatus"
+        - name: user_id
+          in: query
+          description: Filter by buyer user ID (admin only)
+          schema:
+            type: string
+      responses:
+        "200":
+          description: List of orders
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/orders/{orderId}:
+    get:
+      tags: [Billing]
+      operationId: getOrderDetail
+      summary: Get full order detail including installment schedule and invoice metadata
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "ord_002"
+      responses:
+        "200":
+          description: Order detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/orders/{orderId}/installments/{installmentNumber}/pay:
+    post:
+      tags: [Billing]
+      operationId: payInstallment
+      summary: Pay a scheduled installment (2 or 3)
+      description: >
+        Charges a scheduled installment using the deterministic payment gateway (`tok_ok` or `tok_decline`),
+        increments `order.paid_cents`, transitions order status to `paid` once all installments are paid,
+        and enqueues an `installment.paid` outbox notification.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "ord_002"
+        - name: installmentNumber
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 3
+            example: 3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PayInstallmentRequest"
+            example:
+              payment_token: "tok_ok"
+      responses:
+        "200":
+          description: Installment paid and order updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderDetail"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          $ref: "#/components/responses/PaymentRequired"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/orders/{orderId}/refund:
+    post:
+      tags: [Billing]
+      operationId: fullRefundOrder
+      summary: Execute a full refund on an order (Día 0 full refund only, admin only)
+      description: >
+        Día 0 supports **full refunds only** (`refunded_cents = paid_cents`). Transitions the order to `refunded`,
+        marks paid installments as `refunded`, cancels remaining scheduled installments, revokes the linked
+        enrollment, and writes an `order.refunded` notice to `notifications_outbox`.
+        Partial refunds (`POST /api/v1/refunds`) are intentionally reserved for Module 1.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "ord_001"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FullRefundRequest"
+            example:
+              reason: "Solicitud de baja dentro del plazo de desistimiento"
+      responses:
+        "200":
+          description: Full refund processed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/orders/{orderId}/invoice:
+    get:
+      tags: [Legacy Invoicing]
+      operationId: getOrderInvoice
+      summary: Download plain-text sequential invoice receipt (legacy invoicing module)
+      description: >
+        Returns a UTF-8 plain-text receipt generated by `internal/legacy/invoicing/` with sequential
+        numbering (`FC-YYYY-NNNNNN`) and 21% Spanish VAT breakdown. Available to order owner or admin
+        for paid, partially paid, or refunded orders.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "ord_001"
+      responses:
+        "200":
+          description: Plain-text invoice receipt
+          headers:
+            Content-Disposition:
+              description: Suggested filename for download
+              schema:
+                type: string
+                example: 'inline; filename="factura-FC-2027-000001.txt"'
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: |
+                ============================================================
+                FACTORY CAMPUS S.L. (ENTORNO DEMO) · FACTURA SIMPLIFICADA
+                ============================================================
+                Numero:    FC-2027-000001
+                Pedido:    FC-ORD-2027-0001
+                Cliente:   Ana García López <ana.test@example.com>
+                Base imp.: 412,40 EUR
+                IVA (21%): 86,60 EUR
+                TOTAL:     499,00 EUR
+                ============================================================
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/tickets:
+    get:
+      tags: [Support]
+      operationId: listTickets
+      summary: List support tickets
+      description: Students see their own tickets; instructors and admins see all tickets.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/TicketStatus"
+        - name: category
+          in: query
+          schema:
+            $ref: "#/components/schemas/TicketCategory"
+      responses:
+        "200":
+          description: List of support tickets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TicketListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      tags: [Support]
+      operationId: createTicket
+      summary: Open a new support ticket
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTicketRequest"
+            example:
+              subject: "Duda sobre la factura del pedido FC-ORD-2027-0001"
+              category: "billing"
+              priority: "normal"
+              order_id: "ord_001"
+              message: "Hola, ¿dónde puedo consultar el desglose de IVA de mi matrícula?"
+      responses:
+        "201":
+          description: Support ticket created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TicketDetail"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/tickets/{ticketId}:
+    get:
+      tags: [Support]
+      operationId: getTicketDetail
+      summary: Get ticket detail with threaded messages
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: ticketId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "tkt_001"
+      responses:
+        "200":
+          description: Support ticket detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TicketDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      tags: [Support]
+      operationId: updateTicket
+      summary: Update ticket status or priority (instructor or admin only)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: ticketId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "tkt_002"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateTicketRequest"
+            example:
+              status: "resolved"
+      responses:
+        "200":
+          description: Ticket updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TicketSummary"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/tickets/{ticketId}/messages:
+    post:
+      tags: [Support]
+      operationId: createTicketMessage
+      summary: Append a message to a support ticket thread
+      description: >
+        Allowed for the ticket owner or staff (`instructor` / `admin`).
+        Staff replies set `is_staff: true`, automatically move an `open` ticket to `in_progress`,
+        and enqueue a `ticket.replied` notification in `notifications_outbox`.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: ticketId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "tkt_002"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTicketMessageRequest"
+            example:
+              body: "Hemos revisado tu calendario de cuotas: el tercer cobro vence el 1 de abril de 2027."
+      responses:
+        "201":
+          description: Message appended
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TicketMessage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/admin/outbox:
+    get:
+      tags: [Admin Notifications]
+      operationId: listOutboxNotifications
+      summary: Inspect transactional notifications outbox (admin only)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: event_type
+          in: query
+          description: Filter by event type (e.g. order.paid, installment.paid, order.refunded, ticket.created, ticket.replied)
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/OutboxStatus"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: Paginated outbox notifications
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OutboxListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: HS256 JWT obtained from `/api/v1/auth/login`, `/api/v1/auth/register`, or `/api/v1/auth/refresh`.
+
+  responses:
+    BadRequest:
+      description: Invalid request payload or query parameters
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: "validation_error"
+              message: "El campo email es obligatorio y debe tener formato válido."
+    Unauthorized:
+      description: Missing, expired, or invalid authentication credentials
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: "unauthorized"
+              message: "Credenciales inválidas o sesión expirada."
+    Forbidden:
+      description: Authenticated user lacks permission for this resource or action
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: "forbidden"
+              message: "No tienes permisos para realizar esta acción."
+    NotFound:
+      description: Requested resource was not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: "not_found"
+              message: "Recurso no encontrado."
+    Conflict:
+      description: Operation conflicts with current resource state
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: "conflict"
+              message: "El pedido ya fue reembolsado anteriormente."
+    PaymentRequired:
+      description: Simulated payment gateway declined the charge
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: "payment_declined"
+              message: "El pago ha sido rechazado por la pasarela simulada (tok_decline)."
+              details:
+                order_id: "ord_failed_01"
+                gateway_code: "card_declined"
+    InternalServerError:
+      description: Unexpected internal error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: "internal_error"
+              message: "Error interno del servidor."
+
+  schemas:
+    ErrorDetail:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          example: "validation_error"
+        message:
+          type: string
+          example: "El cupón indicado ha caducado."
+        details:
+          type: object
+          additionalProperties: true
+          nullable: true
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          $ref: "#/components/schemas/ErrorDetail"
+
+    HealthResponse:
+      type: object
+      required: [status, version, db, time]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        version:
+          type: string
+          example: "1.0.0-day0"
+        db:
+          type: string
+          enum: [ok, error]
+        time:
+          type: string
+          format: date-time
+
+    UserRole:
+      type: string
+      enum: [student, instructor, admin]
+
+    User:
+      type: object
+      required: [id, email, full_name, role, avatar_initials, created_at]
+      properties:
+        id:
+          type: string
+          example: "usr_student_ana"
+        email:
+          type: string
+          format: email
+          example: "ana.test@example.com"
+        full_name:
+          type: string
+          example: "Ana García López"
+        role:
+          $ref: "#/components/schemas/UserRole"
+        avatar_initials:
+          type: string
+          example: "AG"
+        created_at:
+          type: string
+          format: date-time
+          example: "2027-01-10T09:00:00Z"
+
+    RegisterRequest:
+      type: object
+      required: [email, password, full_name]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+        full_name:
+          type: string
+          minLength: 2
+          maxLength: 120
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 1
+
+    RefreshRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token:
+          type: string
+          minLength: 16
+
+    LogoutRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token:
+          type: string
+          minLength: 16
+
+    AuthResponse:
+      type: object
+      required: [access_token, refresh_token, token_type, expires_in, user]
+      properties:
+        access_token:
+          type: string
+        refresh_token:
+          type: string
+        token_type:
+          type: string
+          enum: [Bearer]
+          example: "Bearer"
+        expires_in:
+          type: integer
+          format: int64
+          description: Access token TTL in seconds
+          example: 3600
+        user:
+          $ref: "#/components/schemas/User"
+
+    CourseLevel:
+      type: string
+      enum: [beginner, intermediate, advanced]
+
+    EditionStatus:
+      type: string
+      enum: [upcoming, active, completed, archived]
+
+    Edition:
+      type: object
+      required: [id, course_id, code, name, start_date, end_date, capacity, enrolled_count, status]
+      properties:
+        id:
+          type: string
+          example: "ed_go_2027_q1"
+        course_id:
+          type: string
+          example: "crs_go_backend"
+        code:
+          type: string
+          example: "GO-2027-01"
+        name:
+          type: string
+          example: "Edición Primavera 2027"
+        start_date:
+          type: string
+          format: date
+          example: "2027-02-15"
+        end_date:
+          type: string
+          format: date
+          example: "2027-04-15"
+        capacity:
+          type: integer
+          example: 40
+        enrolled_count:
+          type: integer
+          example: 1
+        status:
+          $ref: "#/components/schemas/EditionStatus"
+
+    LessonSummary:
+      type: object
+      required: [id, module_id, title, duration_minutes, order_index, is_preview]
+      properties:
+        id:
+          type: string
+          example: "les_go_1_1"
+        module_id:
+          type: string
+          example: "mod_go_1"
+        title:
+          type: string
+          example: "Diseño de servicios HTTP idiomáticos con net/http"
+        duration_minutes:
+          type: integer
+          example: 25
+        order_index:
+          type: integer
+          example: 1
+        is_preview:
+          type: boolean
+          example: true
+        content_markdown:
+          type: string
+          nullable: true
+          description: Included only if `is_preview` is true or caller has course access
+
+    CourseModule:
+      type: object
+      required: [id, course_id, title, description, order_index, lessons]
+      properties:
+        id:
+          type: string
+          example: "mod_go_1"
+        course_id:
+          type: string
+          example: "crs_go_backend"
+        title:
+          type: string
+          example: "Fundamentos de arquitectura y límites HTTP"
+        description:
+          type: string
+          example: "Routing moderno, middlewares observables y separación de dominio."
+        order_index:
+          type: integer
+          example: 1
+        lessons:
+          type: array
+          items:
+            $ref: "#/components/schemas/LessonSummary"
+
+    CourseSummary:
+      type: object
+      required:
+        - id
+        - slug
+        - title
+        - subtitle
+        - description
+        - level
+        - category
+        - instructor_id
+        - instructor_name
+        - price_cents
+        - currency
+        - duration_hours
+        - cover_accent
+        - published
+        - lessons_count
+      properties:
+        id:
+          type: string
+          example: "crs_go_backend"
+        slug:
+          type: string
+          example: "arquitectura-apis-go"
+        title:
+          type: string
+          example: "Arquitectura de APIs en Go en Producción"
+        subtitle:
+          type: string
+          example: "Servicios HTTP mantenibles, SQLite/SQL y dominio puro sin frameworks pesados"
+        description:
+          type: string
+        level:
+          $ref: "#/components/schemas/CourseLevel"
+        category:
+          type: string
+          example: "Backend"
+        instructor_id:
+          type: string
+          example: "usr_instructor_nino"
+        instructor_name:
+          type: string
+          example: "Nino Ruano Martín"
+        price_cents:
+          type: integer
+          format: int64
+          minimum: 0
+          example: 49900
+        currency:
+          type: string
+          enum: [EUR]
+          example: "EUR"
+        duration_hours:
+          type: integer
+          minimum: 1
+          example: 32
+        cover_accent:
+          type: string
+          example: "#2563EB"
+        published:
+          type: boolean
+          example: true
+        lessons_count:
+          type: integer
+          example: 9
+        next_edition:
+          nullable: true
+          allOf:
+            - $ref: "#/components/schemas/Edition"
+
+    CourseListResponse:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/CourseSummary"
+        total:
+          type: integer
+          example: 6
+
+    CourseDetail:
+      allOf:
+        - $ref: "#/components/schemas/CourseSummary"
+        - type: object
+          required: [editions, modules]
+          properties:
+            editions:
+              type: array
+              items:
+                $ref: "#/components/schemas/Edition"
+            modules:
+              type: array
+              items:
+                $ref: "#/components/schemas/CourseModule"
+
+    CreateCourseRequest:
+      type: object
+      required: [slug, title, subtitle, description, level, category, instructor_id, price_cents, duration_hours]
+      properties:
+        slug:
+          type: string
+          pattern: "^[a-z0-9-]+$"
+        title:
+          type: string
+          minLength: 3
+          maxLength: 160
+        subtitle:
+          type: string
+          maxLength: 240
+        description:
+          type: string
+        level:
+          $ref: "#/components/schemas/CourseLevel"
+        category:
+          type: string
+        instructor_id:
+          type: string
+        price_cents:
+          type: integer
+          format: int64
+          minimum: 0
+        duration_hours:
+          type: integer
+          minimum: 1
+        cover_accent:
+          type: string
+          default: "#2563EB"
+        published:
+          type: boolean
+          default: true
+
+    UpdateCourseRequest:
+      type: object
+      required: [title, subtitle, description, level, category, instructor_id, price_cents, duration_hours, published]
+      properties:
+        title:
+          type: string
+          minLength: 3
+          maxLength: 160
+        subtitle:
+          type: string
+          maxLength: 240
+        description:
+          type: string
+        level:
+          $ref: "#/components/schemas/CourseLevel"
+        category:
+          type: string
+        instructor_id:
+          type: string
+        price_cents:
+          type: integer
+          format: int64
+          minimum: 0
+        duration_hours:
+          type: integer
+          minimum: 1
+        cover_accent:
+          type: string
+        published:
+          type: boolean
+
+    CreateEditionRequest:
+      type: object
+      required: [code, name, start_date, end_date, capacity]
+      properties:
+        code:
+          type: string
+          minLength: 3
+          maxLength: 40
+        name:
+          type: string
+          minLength: 3
+          maxLength: 120
+        start_date:
+          type: string
+          format: date
+        end_date:
+          type: string
+          format: date
+        capacity:
+          type: integer
+          minimum: 1
+        status:
+          default: upcoming
+          allOf:
+            - $ref: "#/components/schemas/EditionStatus"
+
+    EnrollmentStatus:
+      type: string
+      enum: [active, completed, revoked]
+
+    EnrollmentSummary:
+      type: object
+      required:
+        - id
+        - user_id
+        - student_name
+        - course_id
+        - course_slug
+        - course_title
+        - course_accent
+        - edition_id
+        - edition_name
+        - order_id
+        - status
+        - progress_percent
+        - completed_lessons
+        - total_lessons
+        - certificate_available
+        - enrolled_at
+      properties:
+        id:
+          type: string
+          example: "enr_001"
+        user_id:
+          type: string
+          example: "usr_student_ana"
+        student_name:
+          type: string
+          example: "Ana García López"
+        course_id:
+          type: string
+          example: "crs_go_backend"
+        course_slug:
+          type: string
+          example: "arquitectura-apis-go"
+        course_title:
+          type: string
+          example: "Arquitectura de APIs en Go en Producción"
+        course_accent:
+          type: string
+          example: "#2563EB"
+        edition_id:
+          type: string
+          example: "ed_go_2027_q1"
+        edition_name:
+          type: string
+          example: "Edición Primavera 2027"
+        order_id:
+          type: string
+          example: "ord_001"
+        status:
+          $ref: "#/components/schemas/EnrollmentStatus"
+        progress_percent:
+          type: integer
+          minimum: 0
+          maximum: 100
+          example: 78
+        completed_lessons:
+          type: integer
+          example: 7
+        total_lessons:
+          type: integer
+          example: 9
+        certificate_available:
+          type: boolean
+          example: false
+        enrolled_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+        revoked_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    EnrollmentListResponse:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnrollmentSummary"
+        total:
+          type: integer
+
+    EnrollmentLessonItem:
+      type: object
+      required: [id, module_id, title, content_markdown, duration_minutes, order_index, completed]
+      properties:
+        id:
+          type: string
+        module_id:
+          type: string
+        title:
+          type: string
+        content_markdown:
+          type: string
+        duration_minutes:
+          type: integer
+        order_index:
+          type: integer
+        completed:
+          type: boolean
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    EnrollmentModuleItem:
+      type: object
+      required: [id, title, description, order_index, lessons]
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+        order_index:
+          type: integer
+        lessons:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnrollmentLessonItem"
+
+    EnrollmentDetail:
+      allOf:
+        - $ref: "#/components/schemas/EnrollmentSummary"
+        - type: object
+          required: [modules]
+          properties:
+            modules:
+              type: array
+              items:
+                $ref: "#/components/schemas/EnrollmentModuleItem"
+
+    LessonProgressRequest:
+      type: object
+      required: [completed]
+      properties:
+        completed:
+          type: boolean
+
+    LessonProgressResponse:
+      type: object
+      required:
+        - enrollment_id
+        - lesson_id
+        - completed
+        - progress_percent
+        - completed_lessons
+        - total_lessons
+        - enrollment_status
+        - certificate_available
+      properties:
+        enrollment_id:
+          type: string
+        lesson_id:
+          type: string
+        completed:
+          type: boolean
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+        progress_percent:
+          type: integer
+          minimum: 0
+          maximum: 100
+        completed_lessons:
+          type: integer
+        total_lessons:
+          type: integer
+        enrollment_status:
+          $ref: "#/components/schemas/EnrollmentStatus"
+        certificate_available:
+          type: boolean
+
+    DiscountType:
+      type: string
+      enum: [percentage, fixed_cents]
+
+    PaymentPlan:
+      type: string
+      enum: [single, installments_3]
+
+    Coupon:
+      type: object
+      required:
+        - id
+        - code
+        - description
+        - discount_type
+        - discount_value
+        - min_order_cents
+        - current_uses
+        - active
+        - created_at
+      properties:
+        id:
+          type: string
+          example: "cpn_campus20"
+        code:
+          type: string
+          example: "CAMPUS20"
+        description:
+          type: string
+          example: "20% de descuento para comunidad y exalumnos"
+        discount_type:
+          $ref: "#/components/schemas/DiscountType"
+        discount_value:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Percentage (1–100) when `percentage`, or integer cents when `fixed_cents`
+          example: 20
+        min_order_cents:
+          type: integer
+          format: int64
+          minimum: 0
+          example: 20000
+        max_uses:
+          type: integer
+          nullable: true
+          example: 100
+        current_uses:
+          type: integer
+          example: 2
+        active:
+          type: boolean
+          example: true
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: "2027-12-31T23:59:59Z"
+        created_at:
+          type: string
+          format: date-time
+
+    CouponListResponse:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Coupon"
+        total:
+          type: integer
+
+    CreateCouponRequest:
+      type: object
+      required: [code, description, discount_type, discount_value]
+      properties:
+        code:
+          type: string
+          minLength: 3
+          maxLength: 40
+        description:
+          type: string
+        discount_type:
+          $ref: "#/components/schemas/DiscountType"
+        discount_value:
+          type: integer
+          format: int64
+          minimum: 1
+        min_order_cents:
+          type: integer
+          format: int64
+          minimum: 0
+          default: 0
+        max_uses:
+          type: integer
+          minimum: 1
+          nullable: true
+        active:
+          type: boolean
+          default: true
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    UpdateCouponRequest:
+      type: object
+      properties:
+        description:
+          type: string
+        min_order_cents:
+          type: integer
+          format: int64
+          minimum: 0
+        max_uses:
+          type: integer
+          minimum: 1
+          nullable: true
+        active:
+          type: boolean
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    ValidateCouponRequest:
+      type: object
+      required: [course_id, payment_plan]
+      properties:
+        course_id:
+          type: string
+          example: "crs_testing_ci"
+        payment_plan:
+          $ref: "#/components/schemas/PaymentPlan"
+        coupon_code:
+          type: string
+          nullable: true
+          example: "CAMPUS20"
+
+    CouponValidationResponse:
+      type: object
+      required:
+        - valid
+        - subtotal_cents
+        - discount_cents
+        - surcharge_cents
+        - total_cents
+        - currency
+        - installment_amounts_cents
+      properties:
+        valid:
+          type: boolean
+          example: true
+        coupon_code:
+          type: string
+          nullable: true
+          example: "CAMPUS20"
+        reason:
+          type: string
+          nullable: true
+          description: Human-readable Spanish explanation when `valid` is false
+        subtotal_cents:
+          type: integer
+          format: int64
+          example: 59900
+        discount_cents:
+          type: integer
+          format: int64
+          example: 11980
+        surcharge_cents:
+          type: integer
+          format: int64
+          example: 2396
+        total_cents:
+          type: integer
+          format: int64
+          example: 50316
+        currency:
+          type: string
+          enum: [EUR]
+          example: "EUR"
+        installment_amounts_cents:
+          type: array
+          items:
+            type: integer
+            format: int64
+          example: [16772, 16772, 16772]
+
+    OrderStatus:
+      type: string
+      enum: [pending, paid, partially_paid, failed, refunded]
+
+    InstallmentStatus:
+      type: string
+      enum: [scheduled, paid, cancelled, refunded]
+
+    PaymentInstallment:
+      type: object
+      required: [id, order_id, installment_number, amount_cents, due_date, status]
+      properties:
+        id:
+          type: string
+          example: "inst_002_1"
+        order_id:
+          type: string
+          example: "ord_002"
+        installment_number:
+          type: integer
+          minimum: 1
+          maximum: 3
+          example: 1
+        amount_cents:
+          type: integer
+          format: int64
+          example: 16772
+        due_date:
+          type: string
+          format: date
+          example: "2027-02-01"
+        status:
+          $ref: "#/components/schemas/InstallmentStatus"
+        paid_at:
+          type: string
+          format: date-time
+          nullable: true
+        payment_reference:
+          type: string
+          nullable: true
+          example: "pay_sim_002_1"
+
+    OrderSummary:
+      type: object
+      required:
+        - id
+        - order_number
+        - user_id
+        - buyer_name
+        - buyer_email
+        - course_id
+        - course_title
+        - edition_id
+        - edition_name
+        - payment_plan
+        - subtotal_cents
+        - discount_cents
+        - surcharge_cents
+        - total_cents
+        - paid_cents
+        - refunded_cents
+        - refundable_cents
+        - currency
+        - status
+        - can_full_refund
+        - created_at
+      properties:
+        id:
+          type: string
+          example: "ord_002"
+        order_number:
+          type: string
+          example: "FC-ORD-2027-0002"
+        user_id:
+          type: string
+          example: "usr_student_ana"
+        buyer_name:
+          type: string
+          example: "Ana García López"
+        buyer_email:
+          type: string
+          format: email
+          example: "ana.test@example.com"
+        course_id:
+          type: string
+          example: "crs_testing_ci"
+        course_title:
+          type: string
+          example: "Testing Determinista y Calidad en CI/CD"
+        edition_id:
+          type: string
+          example: "ed_testing_2027_q1"
+        edition_name:
+          type: string
+          example: "Edición Febrero 2027"
+        coupon_code:
+          type: string
+          nullable: true
+          example: "CAMPUS20"
+        payment_plan:
+          $ref: "#/components/schemas/PaymentPlan"
+        subtotal_cents:
+          type: integer
+          format: int64
+          example: 59900
+        discount_cents:
+          type: integer
+          format: int64
+          example: 11980
+        surcharge_cents:
+          type: integer
+          format: int64
+          example: 2396
+        total_cents:
+          type: integer
+          format: int64
+          example: 50316
+        paid_cents:
+          type: integer
+          format: int64
+          example: 33544
+        refunded_cents:
+          type: integer
+          format: int64
+          example: 0
+        refundable_cents:
+          type: integer
+          format: int64
+          description: Computed as `paid_cents - refunded_cents`
+          example: 33544
+        currency:
+          type: string
+          enum: [EUR]
+          example: "EUR"
+        status:
+          $ref: "#/components/schemas/OrderStatus"
+        invoice_number:
+          type: string
+          nullable: true
+          example: "FC-2027-000002"
+        can_full_refund:
+          type: boolean
+          example: true
+        refund_reason:
+          type: string
+          nullable: true
+        refunded_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    OrderDetail:
+      allOf:
+        - $ref: "#/components/schemas/OrderSummary"
+        - type: object
+          required: [installments]
+          properties:
+            enrollment_id:
+              type: string
+              nullable: true
+              example: "enr_002"
+            installments:
+              type: array
+              items:
+                $ref: "#/components/schemas/PaymentInstallment"
+
+    OrderListResponse:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/OrderSummary"
+        total:
+          type: integer
+
+    CheckoutRequest:
+      type: object
+      required: [course_id, edition_id, payment_plan, payment_token]
+      properties:
+        course_id:
+          type: string
+        edition_id:
+          type: string
+        payment_plan:
+          $ref: "#/components/schemas/PaymentPlan"
+        coupon_code:
+          type: string
+          nullable: true
+        payment_token:
+          type: string
+          description: Deterministic simulated gateway token (`tok_ok` succeeds, `tok_decline` declines)
+          example: "tok_ok"
+
+    CheckoutResponse:
+      type: object
+      required: [order, enrollment]
+      properties:
+        order:
+          $ref: "#/components/schemas/OrderDetail"
+        enrollment:
+          $ref: "#/components/schemas/EnrollmentSummary"
+
+    PayInstallmentRequest:
+      type: object
+      required: [payment_token]
+      properties:
+        payment_token:
+          type: string
+          description: Deterministic simulated gateway token (`tok_ok` or `tok_decline`)
+          example: "tok_ok"
+
+    FullRefundRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+          example: "Desistimiento solicitado por la alumna"
+
+    TicketCategory:
+      type: string
+      enum: [billing, technical, content, certificate, other]
+
+    TicketStatus:
+      type: string
+      enum: [open, in_progress, resolved, closed]
+
+    TicketPriority:
+      type: string
+      enum: [low, normal, high]
+
+    TicketMessage:
+      type: object
+      required: [id, ticket_id, author_id, author_name, author_role, body, is_staff, created_at]
+      properties:
+        id:
+          type: string
+          example: "msg_001_1"
+        ticket_id:
+          type: string
+          example: "tkt_001"
+        author_id:
+          type: string
+          example: "usr_student_ana"
+        author_name:
+          type: string
+          example: "Ana García López"
+        author_role:
+          $ref: "#/components/schemas/UserRole"
+        body:
+          type: string
+        is_staff:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+
+    TicketSummary:
+      type: object
+      required:
+        - id
+        - ticket_number
+        - user_id
+        - author_name
+        - subject
+        - category
+        - status
+        - priority
+        - messages_count
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          example: "tkt_001"
+        ticket_number:
+          type: string
+          example: "FC-TKT-0001"
+        user_id:
+          type: string
+          example: "usr_student_ana"
+        author_name:
+          type: string
+          example: "Ana García López"
+        course_id:
+          type: string
+          nullable: true
+          example: "crs_go_backend"
+        order_id:
+          type: string
+          nullable: true
+          example: "ord_001"
+        subject:
+          type: string
+          example: "Duda sobre pool de conexiones SQLite en tests paralelos"
+        category:
+          $ref: "#/components/schemas/TicketCategory"
+        status:
+          $ref: "#/components/schemas/TicketStatus"
+        priority:
+          $ref: "#/components/schemas/TicketPriority"
+        messages_count:
+          type: integer
+          example: 2
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    TicketDetail:
+      allOf:
+        - $ref: "#/components/schemas/TicketSummary"
+        - type: object
+          required: [messages]
+          properties:
+            messages:
+              type: array
+              items:
+                $ref: "#/components/schemas/TicketMessage"
+
+    TicketListResponse:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TicketSummary"
+        total:
+          type: integer
+
+    CreateTicketRequest:
+      type: object
+      required: [subject, category, message]
+      properties:
+        subject:
+          type: string
+          minLength: 4
+          maxLength: 200
+        category:
+          $ref: "#/components/schemas/TicketCategory"
+        priority:
+          default: normal
+          allOf:
+            - $ref: "#/components/schemas/TicketPriority"
+        course_id:
+          type: string
+          nullable: true
+        order_id:
+          type: string
+          nullable: true
+        message:
+          type: string
+          minLength: 5
+          maxLength: 4000
+
+    CreateTicketMessageRequest:
+      type: object
+      required: [body]
+      properties:
+        body:
+          type: string
+          minLength: 1
+          maxLength: 4000
+
+    UpdateTicketRequest:
+      type: object
+      properties:
+        status:
+          $ref: "#/components/schemas/TicketStatus"
+        priority:
+          $ref: "#/components/schemas/TicketPriority"
+
+    OutboxStatus:
+      type: string
+      enum: [pending, sent, failed]
+
+    OutboxNotification:
+      type: object
+      required: [id, event_type, recipient_email, subject, body, status, created_at]
+      properties:
+        id:
+          type: string
+          example: "ntf_001"
+        event_type:
+          type: string
+          example: "order.paid"
+        recipient_email:
+          type: string
+          format: email
+          example: "ana.test@example.com"
+        recipient_user_id:
+          type: string
+          nullable: true
+          example: "usr_student_ana"
+        subject:
+          type: string
+          example: "Confirmación de matrícula · Arquitectura de APIs en Go en Producción"
+        body:
+          type: string
+        payload_json:
+          type: string
+          description: Raw JSON payload stored with the outbox event
+        status:
+          $ref: "#/components/schemas/OutboxStatus"
+        created_at:
+          type: string
+          format: date-time
+        processed_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    OutboxListResponse:
+      type: object
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/OutboxNotification"
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
