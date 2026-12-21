@@ -37,7 +37,7 @@ type Dependencies struct {
 	CORSOrigins []string
 }
 
-// Server exposes the 32 REST endpoints defined in openapi.yaml.
+// Server exposes the REST endpoints defined in openapi.yaml.
 type Server struct {
 	db          *sql.DB
 	auth        *auth.Service
@@ -51,7 +51,7 @@ type Server struct {
 	handler     http.Handler
 }
 
-// NewServer constructs the HTTP server and registers all 32 operations across 28 routes.
+// NewServer constructs the HTTP server and registers the API routes.
 func NewServer(deps Dependencies) *Server {
 	origins := deps.CORSOrigins
 	if len(origins) == 0 {
@@ -105,8 +105,9 @@ func NewServer(deps Dependencies) *Server {
 	mux.HandleFunc("GET /api/v1/orders/{orderId}", s.requireAuth(s.handleGetOrderDetail))
 	mux.HandleFunc("POST /api/v1/orders/{orderId}/installments/{installmentNumber}/pay", s.requireAuth(s.handlePayInstallment))
 
-	// 25. Día 0 Full Refund only (partial refunds POST /api/v1/refunds reserved for Module 1)
+	// Refunds
 	mux.HandleFunc("POST /api/v1/orders/{orderId}/refund", s.requireRoles([]string{auth.RoleAdmin}, s.handleFullRefundOrder))
+	mux.HandleFunc("POST /api/v1/refunds", s.requireRoles([]string{auth.RoleAdmin}, s.handlePartialRefund))
 
 	// 26. Legacy Invoicing
 	mux.HandleFunc("GET /api/v1/orders/{orderId}/invoice", s.requireAuth(s.handleGetOrderInvoice))
