@@ -1,0 +1,45 @@
+internal/http/api_test.go
+  s_e4e38b6a75e4bb::t_083584b077054e 164,166,168,170-171,174
+  s_e4e38b6a75e4bb::t_7e2f309ba2e98e 6,28,72
+internal/db/db_test.go
+  s_e4e38b6a75e4bb::t_13bbb3c4a9ff3b 32-33
+internal/http/middleware.go
+  s_e4e38b6a75e4bb::t_13bbb3c4a9ff3b 80
+openapi.yaml
+  s_e4e38b6a75e4bb::t_083584b077054e 841-842
+  s_e4e38b6a75e4bb::t_7e2f309ba2e98e 6,28,835-840,843-851,857-886,891,893,2276-2304
+  s_e4e38b6a75e4bb::t_5ff968c32f114f 852-856
+  s_e4e38b6a75e4bb::t_d442f2c0721069 2305
+internal/billing/store.go
+  s_e4e38b6a75e4bb::t_13bbb3c4a9ff3b 690-703,706,718,721,723-724,726,787
+migrations/014_refunds.sql
+  s_e4e38b6a75e4bb::t_13bbb3c4a9ff3b 1-8,10-11
+  s_e4e38b6a75e4bb::t_5ff968c32f114f 9,12
+internal/billing/partial_refund.go
+  s_e4e38b6a75e4bb::t_13bbb3c4a9ff3b 1-57,60,62-112
+  s_e4e38b6a75e4bb::t_5ff968c32f114f 58-59,61
+internal/http/partial_refund_test.go
+  s_e4e38b6a75e4bb::t_5ff968c32f114f 105-154
+  s_e4e38b6a75e4bb::t_083584b077054e 166-212,214-215
+  s_e4e38b6a75e4bb::t_7e2f309ba2e98e 1-104,155-165,213,216-217
+internal/http/refund_handler.go
+  s_e4e38b6a75e4bb::t_13bbb3c4a9ff3b 4,36-67
+internal/http/server.go
+  s_e4e38b6a75e4bb::t_13bbb3c4a9ff3b 40,54,108,110
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b39d3515f943c63aebd5b4278780a21145c80184",
+  "prompts": {},
+  "sessions": {
+    "s_e4e38b6a75e4bb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29891-9a3b-7343-805b-6d5d596e62f8",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "antoniolg <antonio@devexperto.com>"
+    }
+  }
+}
