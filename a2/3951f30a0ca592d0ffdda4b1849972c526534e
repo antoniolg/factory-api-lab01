@@ -1,0 +1,19 @@
+.github/workflows/issue-to-pr.yml
+  s_a106a833bc0ddc::t_dc486f5d32a2ca 1-178
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a23951f30a0ca592d0ffdda4b1849972c526534e",
+  "prompts": {},
+  "sessions": {
+    "s_a106a833bc0ddc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7218fdd5-2a57-4a60-9bff-7a652fd1c6f7",
+        "model": "unknown"
+      },
+      "human_author": "antoniolg <antonio@devexperto.com>"
+    }
+  }
+}
