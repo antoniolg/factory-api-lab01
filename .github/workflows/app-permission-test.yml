@@ -8,10 +8,21 @@ permissions: {}
 jobs:
   verify-app-permissions:
     name: Verify GitHub App effective permissions
+    if: ${{ github.ref == 'refs/heads/main' && github.ref_type == 'branch' }}
     runs-on: ubuntu-latest
+    environment: agent-publisher
     timeout-minutes: 10
 
     steps:
+      - name: Guard execution branch is main
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_REF}" != "refs/heads/main" || "${GITHUB_REF_TYPE}" != "branch" ]]; then
+            echo "::error::This workflow can only run from refs/heads/main (got ref=${GITHUB_REF}, ref_type=${GITHUB_REF_TYPE})."
+            exit 1
+          fi
+
       - name: Create GitHub App installation token
         id: app-token
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
