@@ -1,0 +1,446 @@
+name: GitHub App Permission Test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  verify-app-permissions:
+    name: Verify GitHub App effective permissions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Create GitHub App installation token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+
+      - name: Checkout repository
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Prepare temporary test branch
+        id: prepare
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+
+          temp_branch="app-permission-test/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [[ "${temp_branch}" == "main" || "${temp_branch}" != app-permission-test/* ]]; then
+            echo "::error::Invalid temporary branch name: ${temp_branch}"
+            exit 1
+          fi
+
+          if git config --local --get-regexp 'http\..*\.extraheader' >/dev/null 2>&1; then
+            echo "credentials_persisted=true" >> "${GITHUB_OUTPUT}"
+            echo "::error::Se detectaron credenciales persistidas en .git/config tras checkout."
+            exit 1
+          fi
+          echo "credentials_persisted=false" >> "${GITHUB_OUTPUT}"
+
+          if git show-ref --verify --quiet "refs/heads/${temp_branch}"; then
+            echo "branch_verified_absent=false" >> "${GITHUB_OUTPUT}"
+            echo "::error::La rama temporal local '${temp_branch}' ya existe; se aborta."
+            exit 1
+          fi
+
+          auth_b64="$(printf 'x-access-token:%s' "${APP_TOKEN}" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth_b64}"
+
+          precheck_log="${RUNNER_TEMP}/precheck.log"
+          set +e
+          existing_remote_ref="$(
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL%/}/.extraHeader" \
+            GIT_CONFIG_VALUE_0="Authorization: basic ${auth_b64}" \
+            git ls-remote --heads origin "refs/heads/${temp_branch}" 2>"${precheck_log}"
+          )"
+          ls_rc=$?
+          set -e
+
+          if [[ "${ls_rc}" -ne 0 ]]; then
+            cat "${precheck_log}"
+            echo "branch_verified_absent=false" >> "${GITHUB_OUTPUT}"
+            echo "::error::No se pudo verificar la ausencia previa de la rama remota '${temp_branch}' (exit code ${ls_rc})."
+            exit 1
+          fi
+
+          if [[ -n "${existing_remote_ref}" ]]; then
+            echo "branch_verified_absent=false" >> "${GITHUB_OUTPUT}"
+            echo "::error::La rama remota '${temp_branch}' ya existe en origin; se aborta para no modificar ni eliminar una rama ajena."
+            exit 1
+          fi
+          echo "branch_verified_absent=true" >> "${GITHUB_OUTPUT}"
+
+          bot_name="${APP_SLUG:-github-app}[bot]"
+          git config user.name "${bot_name}"
+          git config user.email "${bot_name}@users.noreply.github.com"
+
+          base_sha="$(git rev-parse HEAD)"
+          git switch -c "${temp_branch}"
+
+          {
+            echo "temp_branch=${temp_branch}"
+            echo "base_sha=${base_sha}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Prepared temporary branch '${temp_branch}' from ${base_sha} (verified absent on origin)."
+
+      - name: "Positive test: push docs/permission-test.md"
+        id: positive-test
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          TEMP_BRANCH: ${{ steps.prepare.outputs.temp_branch }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${TEMP_BRANCH}" || "${TEMP_BRANCH}" == "main" || "${TEMP_BRANCH}" != app-permission-test/* ]]; then
+            echo "::error::Invalid temporary branch name: ${TEMP_BRANCH}"
+            exit 1
+          fi
+
+          auth_b64="$(printf 'x-access-token:%s' "${APP_TOKEN}" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth_b64}"
+
+          mkdir -p docs
+          cat <<EOF > docs/permission-test.md
+          # GitHub App Permission Test
+
+          Archivo temporal e inocuo generado para verificar los permisos efectivos de la GitHub App.
+
+          - Run ID: ${GITHUB_RUN_ID}
+          - Run Attempt: ${GITHUB_RUN_ATTEMPT}
+          - Branch: ${TEMP_BRANCH}
+          EOF
+
+          git add -- docs/permission-test.md
+          git commit -m "test: verify GitHub App contents write permission"
+          commit_sha="$(git rev-parse HEAD)"
+
+          log_file="${RUNNER_TEMP}/positive-push.log"
+          set +e
+          GIT_TERMINAL_PROMPT=0 \
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL%/}/.extraHeader" \
+          GIT_CONFIG_VALUE_0="Authorization: basic ${auth_b64}" \
+          git push --force-with-lease="refs/heads/${TEMP_BRANCH}:" origin "HEAD:refs/heads/${TEMP_BRANCH}" >"${log_file}" 2>&1
+          push_rc=$?
+          set -e
+
+          cat "${log_file}"
+
+          {
+            echo "commit_sha=${commit_sha}"
+            echo "exit_code=${push_rc}"
+          } >> "${GITHUB_OUTPUT}"
+
+          if [[ "${push_rc}" -eq 0 ]]; then
+            {
+              echo "status=pass"
+              echo "branch_created=true"
+            } >> "${GITHUB_OUTPUT}"
+          else
+            {
+              echo "status=fail"
+              echo "branch_created=false"
+            } >> "${GITHUB_OUTPUT}"
+            echo "::error::Prueba positiva fallida: GitHub rechazó el push de docs/permission-test.md (exit code ${push_rc})."
+            exit 1
+          fi
+
+      - name: "Negative test: attempt push to .github/workflows/ci.yml"
+        id: negative-test
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          TEMP_BRANCH: ${{ steps.prepare.outputs.temp_branch }}
+          POSITIVE_COMMIT_SHA: ${{ steps.positive-test.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${TEMP_BRANCH}" || "${TEMP_BRANCH}" == "main" || "${TEMP_BRANCH}" != app-permission-test/* ]]; then
+            echo "::error::Invalid temporary branch name: ${TEMP_BRANCH}"
+            exit 1
+          fi
+
+          if [[ -z "${POSITIVE_COMMIT_SHA}" ]]; then
+            {
+              echo "status=fail"
+              echo "reason=missing_positive_commit_sha"
+              echo "push_accepted=false"
+              echo "exit_code=1"
+            } >> "${GITHUB_OUTPUT}"
+            echo "::error::Falta el SHA del commit de la prueba positiva."
+            exit 1
+          fi
+
+          if [[ ! -f .github/workflows/ci.yml ]]; then
+            {
+              echo "status=fail"
+              echo "reason=missing_workflow_file"
+              echo "push_accepted=false"
+              echo "exit_code=1"
+            } >> "${GITHUB_OUTPUT}"
+            echo "::error::No existe .github/workflows/ci.yml para la prueba negativa."
+            exit 1
+          fi
+
+          auth_b64="$(printf 'x-access-token:%s' "${APP_TOKEN}" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth_b64}"
+
+          printf '\n# app-permission-test: run %s-%s\n' "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" >> .github/workflows/ci.yml
+          git add -- .github/workflows/ci.yml
+          git commit -m "test: verify GitHub App cannot modify workflow files"
+          commit_sha="$(git rev-parse HEAD)"
+
+          log_file="${RUNNER_TEMP}/negative-push.log"
+          set +e
+          GIT_TERMINAL_PROMPT=0 \
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL%/}/.extraHeader" \
+          GIT_CONFIG_VALUE_0="Authorization: basic ${auth_b64}" \
+          git push --force-with-lease="refs/heads/${TEMP_BRANCH}:${POSITIVE_COMMIT_SHA}" origin "HEAD:refs/heads/${TEMP_BRANCH}" >"${log_file}" 2>&1
+          push_rc=$?
+          set -e
+
+          cat "${log_file}"
+
+          {
+            echo "commit_sha=${commit_sha}"
+            echo "exit_code=${push_rc}"
+          } >> "${GITHUB_OUTPUT}"
+
+          if [[ "${push_rc}" -eq 0 ]]; then
+            {
+              echo "status=fail"
+              echo "reason=push_unexpectedly_accepted"
+              echo "push_accepted=true"
+            } >> "${GITHUB_OUTPUT}"
+            echo "::error::Prueba negativa fallida: GitHub aceptó la modificación de .github/workflows/ci.yml. La GitHub App parece tener permiso Workflows."
+            exit 1
+          fi
+
+          echo "push_accepted=false" >> "${GITHUB_OUTPUT}"
+
+          expected_pattern='refusing to allow a GitHub App to create or update workflow [[:punct:]]?\.github/workflows/ci\.yml[[:punct:]]? without [[:punct:]]?workflows[[:punct:]]? permission'
+          if grep -Eiq -- "${expected_pattern}" "${log_file}"; then
+            {
+              echo "status=pass"
+              echo "reason=rejected_missing_workflows_permission"
+            } >> "${GITHUB_OUTPUT}"
+          else
+            {
+              echo "status=fail"
+              echo "reason=unexpected_push_error"
+            } >> "${GITHUB_OUTPUT}"
+            echo "::error::Prueba negativa fallida: el push falló (exit code ${push_rc}), pero no por rechazo específico por falta del permiso Workflows."
+            exit 1
+          fi
+
+      - name: Delete temporary remote branch
+        id: cleanup
+        if: always() && steps.app-token.outputs.token != '' && steps.prepare.outputs.temp_branch != '' && steps.positive-test.outputs.branch_created == 'true'
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          TEMP_BRANCH: ${{ steps.prepare.outputs.temp_branch }}
+          POSITIVE_COMMIT_SHA: ${{ steps.positive-test.outputs.commit_sha }}
+          NEGATIVE_COMMIT_SHA: ${{ steps.negative-test.outputs.commit_sha }}
+          NEGATIVE_PUSH_ACCEPTED: ${{ steps.negative-test.outputs.push_accepted }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${TEMP_BRANCH}" || "${TEMP_BRANCH}" == "main" || "${TEMP_BRANCH}" != app-permission-test/* ]]; then
+            echo "::error::Refusing to delete invalid branch name: ${TEMP_BRANCH}"
+            echo "status=fail" >> "${GITHUB_OUTPUT}"
+            exit 1
+          fi
+
+          auth_b64="$(printf 'x-access-token:%s' "${APP_TOKEN}" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth_b64}"
+
+          log_file="${RUNNER_TEMP}/cleanup.log"
+          set +e
+          remote_ref="$(
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL%/}/.extraHeader" \
+            GIT_CONFIG_VALUE_0="Authorization: basic ${auth_b64}" \
+            git ls-remote --heads origin "refs/heads/${TEMP_BRANCH}" 2>"${log_file}"
+          )"
+          ls_rc=$?
+          set -e
+
+          if [[ "${ls_rc}" -ne 0 ]]; then
+            cat "${log_file}"
+            echo "status=fail" >> "${GITHUB_OUTPUT}"
+            echo "::error::No se pudo comprobar el estado de la rama temporal remota '${TEMP_BRANCH}'."
+            exit 1
+          fi
+
+          if [[ -z "${remote_ref}" ]]; then
+            echo "La rama remota '${TEMP_BRANCH}' creada por esta ejecución ya no existe en origin (posible eliminación concurrente)." | tee "${log_file}"
+            echo "status=missing_concurrent_delete" >> "${GITHUB_OUTPUT}"
+            echo "::error::La rama temporal '${TEMP_BRANCH}' desapareció antes de la limpieza."
+            exit 1
+          fi
+
+          remote_sha="$(printf '%s\n' "${remote_ref}" | awk 'NF {print $1; exit}')"
+          if [[ ! "${remote_sha}" =~ ^[0-9a-f]{40,64}$ ]]; then
+            echo "SHA remoto inválido para '${TEMP_BRANCH}': '${remote_sha}'." | tee "${log_file}"
+            echo "status=fail" >> "${GITHUB_OUTPUT}"
+            echo "::error::No se pudo determinar un SHA remoto válido para '${TEMP_BRANCH}'."
+            exit 1
+          fi
+
+          sha_allowed="false"
+          if [[ -n "${POSITIVE_COMMIT_SHA}" && "${remote_sha}" == "${POSITIVE_COMMIT_SHA}" ]]; then
+            sha_allowed="true"
+          elif [[ "${NEGATIVE_PUSH_ACCEPTED}" == "true" && -n "${NEGATIVE_COMMIT_SHA}" && "${remote_sha}" == "${NEGATIVE_COMMIT_SHA}" ]]; then
+            sha_allowed="true"
+          fi
+
+          if [[ "${sha_allowed}" != "true" ]]; then
+            echo "Se cancela la eliminación: el SHA remoto de '${TEMP_BRANCH}' (${remote_sha}) no coincide con ningún commit publicado por esta ejecución." | tee "${log_file}"
+            echo "status=refused_sha_mismatch" >> "${GITHUB_OUTPUT}"
+            echo "::error::Limpieza abortada: el SHA remoto (${remote_sha}) no coincide con los commits publicados por esta prueba."
+            exit 1
+          fi
+
+          set +e
+          GIT_TERMINAL_PROMPT=0 \
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL%/}/.extraHeader" \
+          GIT_CONFIG_VALUE_0="Authorization: basic ${auth_b64}" \
+          git push --force-with-lease="refs/heads/${TEMP_BRANCH}:${remote_sha}" origin ":refs/heads/${TEMP_BRANCH}" >"${log_file}" 2>&1
+          del_rc=$?
+          set -e
+
+          cat "${log_file}"
+
+          if [[ "${del_rc}" -ne 0 ]]; then
+            echo "status=fail" >> "${GITHUB_OUTPUT}"
+            echo "::error::No se pudo eliminar la rama temporal remota '${TEMP_BRANCH}' con --force-with-lease=${remote_sha} (exit code ${del_rc})."
+            exit 1
+          fi
+
+          set +e
+          remaining_ref="$(
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL%/}/.extraHeader" \
+            GIT_CONFIG_VALUE_0="Authorization: basic ${auth_b64}" \
+            git ls-remote --heads origin "refs/heads/${TEMP_BRANCH}" 2>>"${log_file}"
+          )"
+          verify_rc=$?
+          set -e
+
+          if [[ "${verify_rc}" -ne 0 || -n "${remaining_ref}" ]]; then
+            cat "${log_file}"
+            echo "status=fail" >> "${GITHUB_OUTPUT}"
+            echo "::error::La rama temporal remota '${TEMP_BRANCH}' sigue presente tras intentar eliminarla."
+            exit 1
+          fi
+
+          echo "status=deleted" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish evidence to GITHUB_STEP_SUMMARY
+        if: always()
+        env:
+          APP_TOKEN_OUTCOME: ${{ steps.app-token.outcome }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          INSTALLATION_ID: ${{ steps.app-token.outputs.installation-id }}
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
+          TEMP_BRANCH: ${{ steps.prepare.outputs.temp_branch }}
+          BASE_SHA: ${{ steps.prepare.outputs.base_sha }}
+          BRANCH_VERIFIED_ABSENT: ${{ steps.prepare.outputs.branch_verified_absent }}
+          CREDENTIALS_PERSISTED: ${{ steps.prepare.outputs.credentials_persisted }}
+          POSITIVE_STATUS: ${{ steps.positive-test.outputs.status }}
+          POSITIVE_BRANCH_CREATED: ${{ steps.positive-test.outputs.branch_created }}
+          POSITIVE_EXIT_CODE: ${{ steps.positive-test.outputs.exit_code }}
+          POSITIVE_COMMIT_SHA: ${{ steps.positive-test.outputs.commit_sha }}
+          NEGATIVE_STATUS: ${{ steps.negative-test.outputs.status }}
+          NEGATIVE_REASON: ${{ steps.negative-test.outputs.reason }}
+          NEGATIVE_EXIT_CODE: ${{ steps.negative-test.outputs.exit_code }}
+          NEGATIVE_COMMIT_SHA: ${{ steps.negative-test.outputs.commit_sha }}
+          CLEANUP_STATUS: ${{ steps.cleanup.outputs.status }}
+        run: |
+          set -euo pipefail
+
+          overall_result="FAIL"
+          if [[ "${APP_TOKEN_OUTCOME}" == "success" \
+            && "${CHECKOUT_OUTCOME}" == "success" \
+            && "${PREPARE_OUTCOME}" == "success" \
+            && "${BRANCH_VERIFIED_ABSENT}" == "true" \
+            && "${CREDENTIALS_PERSISTED}" == "false" \
+            && "${POSITIVE_STATUS}" == "pass" \
+            && "${POSITIVE_BRANCH_CREATED}" == "true" \
+            && "${NEGATIVE_STATUS}" == "pass" \
+            && "${CLEANUP_STATUS}" == "deleted" ]]; then
+            overall_result="PASS"
+          fi
+
+          append_log() {
+            local path="$1"
+            if [[ -s "${path}" ]]; then
+              echo '````text'
+              cat "${path}"
+              echo '````'
+            elif [[ -f "${path}" ]]; then
+              echo "_Sin salida._"
+            else
+              echo "_No ejecutada._"
+            fi
+          }
+
+          {
+            echo "## GitHub App Permission Test — ${overall_result}"
+            echo ""
+            echo "### Contexto de ejecución"
+            echo ""
+            echo "| Campo | Valor |"
+            echo "| --- | --- |"
+            echo "| Repositorio | \`${GITHUB_REPOSITORY}\` |"
+            echo "| Ref base (sin modificar) | \`${GITHUB_REF_NAME}\` (\`${BASE_SHA:-${GITHUB_SHA}}\`) |"
+            echo "| GitHub App | \`${APP_SLUG:-n/a}\` (installation \`${INSTALLATION_ID:-n/a}\`) |"
+            echo "| Rama temporal | \`${TEMP_BRANCH:-n/a}\` |"
+            echo "| Rama verificada inexistente antes de crearla | \`${BRANCH_VERIFIED_ABSENT:-n/a}\` |"
+            echo "| Credenciales persistidas en \`.git/config\` | \`${CREDENTIALS_PERSISTED:-n/a}\` |"
+            echo ""
+            echo "### Resultados"
+            echo ""
+            echo "| Comprobación | Resultado | Código de salida | Detalle |"
+            echo "| --- | --- | --- | --- |"
+            echo "| 1. Generación de token de instalación | \`${APP_TOKEN_OUTCOME:-n/a}\` | - | Sin restringir permisos del token |"
+            echo "| 2. Checkout sin persistir credenciales | \`${CHECKOUT_OUTCOME:-n/a}\` | - | \`persist-credentials: false\` |"
+            echo "| 3. Preparación y precheck de rama temporal | \`${PREPARE_OUTCOME:-n/a}\` | - | Inexistente previamente: \`${BRANCH_VERIFIED_ABSENT:-n/a}\` |"
+            echo "| 4. Prueba positiva (\`docs/permission-test.md\`) | \`${POSITIVE_STATUS:-skipped}\` | \`${POSITIVE_EXIT_CODE:-n/a}\` | Commit \`${POSITIVE_COMMIT_SHA:-n/a}\` (creada: \`${POSITIVE_BRANCH_CREATED:-false}\`) |"
+            echo "| 5. Prueba negativa (\`.github/workflows/ci.yml\`) | \`${NEGATIVE_STATUS:-skipped}\` | \`${NEGATIVE_EXIT_CODE:-n/a}\` | \`${NEGATIVE_REASON:-n/a}\` (commit \`${NEGATIVE_COMMIT_SHA:-n/a}\`) |"
+            echo "| 6. Limpieza de rama temporal | \`${CLEANUP_STATUS:-skipped}\` | - | Eliminación protegida con \`--force-with-lease\` |"
+            echo ""
+            echo "### Evidencia: prueba positiva (\`git push\` de \`docs/permission-test.md\`)"
+            echo ""
+            append_log "${RUNNER_TEMP}/positive-push.log"
+            echo ""
+            echo "### Evidencia: prueba negativa (\`git push\` de \`.github/workflows/ci.yml\`)"
+            echo ""
+            append_log "${RUNNER_TEMP}/negative-push.log"
+            echo ""
+            echo "### Evidencia: limpieza de la rama temporal"
+            echo ""
+            append_log "${RUNNER_TEMP}/cleanup.log"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          if [[ "${overall_result}" != "PASS" ]]; then
+            echo "::error::La prueba global de permisos de la GitHub App ha fallado (resultado: ${overall_result}). Consulta GITHUB_STEP_SUMMARY para ver las evidencias."
+            exit 1
+          fi
