@@ -151,6 +151,45 @@ jobs:
       - name: Run unit and integration tests with race detector
         run: go test -race -count=1 ./...
 
+      - name: Generate patch including new files
+        run: |
+          set -euo pipefail
+
+          patch_dir="${RUNNER_TEMP}/patch-artifact"
+          patch_file="${patch_dir}/changes.patch"
+          mkdir -p "${patch_dir}"
+
+          tmp_index="$(mktemp "${RUNNER_TEMP}/git-index.XXXXXX")"
+          trap 'rm -f "${tmp_index}"' EXIT
+          cp .git/index "${tmp_index}"
+
+          GIT_INDEX_FILE="${tmp_index}" git -c core.hooksPath=/dev/null add -A
+          GIT_INDEX_FILE="${tmp_index}" git \
+            -c core.autocrlf=false \
+            -c core.quotePath=false \
+            -c diff.noprefix=false \
+            -c diff.mnemonicPrefix=false \
+            diff --cached --no-renames --no-ext-diff --no-textconv --no-color \
+            --src-prefix=a/ --dst-prefix=b/ "${GITHUB_SHA}" -- > "${patch_file}"
+
+          if [[ ! -s "${patch_file}" ]]; then
+            echo "::error::OpenCode did not produce any file changes to publish."
+            exit 1
+          fi
+
+          patch_size="$(wc -c < "${patch_file}")"
+          echo "Generated patch (${patch_size} bytes) at ${patch_file}."
+
+      - name: Upload patch artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: opencode-patch
+          path: ${{ runner.temp }}/patch-artifact/changes.patch
+          if-no-files-found: error
+          retention-days: 7
+          include-hidden-files: false
+          overwrite: false
+
       - name: Summarize modified files
         if: ${{ !cancelled() }}
         run: |
@@ -175,4 +214,686 @@ jobs:
             echo '```text'
             git diff --stat
             echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  publish-pr:
+    name: Validate patch and publish PR as GitHub App
+    needs: implement-issue
+    if: ${{ success() && github.ref == 'refs/heads/main' && github.ref_type == 'branch' }}
+    runs-on: ubuntu-latest
+    environment: agent-publisher
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Guard publication branch and inputs
+        env:
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_REF}" != "refs/heads/main" || "${GITHUB_REF_TYPE}" != "branch" ]]; then
+            echo "::error::Publications are only allowed from refs/heads/main (got ref=${GITHUB_REF}, ref_type=${GITHUB_REF_TYPE})."
+            exit 1
+          fi
+
+          if [[ ! "${ISSUE_NUMBER}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::issue_number must be a positive integer."
+            exit 1
+          fi
+
+          if [[ ! "${REPOSITORY_ID}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid repository_id: ${REPOSITORY_ID}"
+            exit 1
+          fi
+
+      - name: Checkout clean repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify no checkout credentials were persisted
+        run: |
+          set -euo pipefail
+
+          if git config --local --get-regexp 'http\..*\.extraheader' >/dev/null 2>&1; then
+            echo "::error::Persisted HTTP credentials were detected in .git/config after checkout."
+            exit 1
+          fi
+
+      - name: Fetch issue metadata from GitHub
+        id: issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+        run: |
+          set -euo pipefail
+
+          gh issue view "${ISSUE_NUMBER}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --json number,title \
+            > "${RUNNER_TEMP}/trusted-issue.json"
+
+          verified_number="$(jq -er '.number' "${RUNNER_TEMP}/trusted-issue.json")"
+          if [[ "${verified_number}" != "${ISSUE_NUMBER}" ]]; then
+            echo "::error::Fetched issue number (${verified_number}) does not match input (${ISSUE_NUMBER})."
+            exit 1
+          fi
+
+          sanitized_title="$(
+            jq -er '.title | gsub("[\\r\\n\\t]+"; " ") | gsub("  +"; " ") | sub("^ "; "") | sub(" $"; "") | .[0:140]' \
+              "${RUNNER_TEMP}/trusted-issue.json"
+          )"
+
+          {
+            echo "number=${verified_number}"
+            echo "title=${sanitized_title}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Download patch artifact from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: opencode-patch
+          path: ${{ runner.temp }}/downloaded-patch
+          digest-mismatch: error
+
+      - name: Validate untrusted patch before applying
+        env:
+          PATCH_DIR: ${{ runner.temp }}/downloaded-patch
+          MAX_PATCH_BYTES: "524288"
+          MAX_CHANGED_FILES: "50"
+        run: |
+          set -euo pipefail
+
+          python3 -I - <<'PY'
+          import os
+          import posixpath
+          import re
+          import subprocess
+          import sys
+
+          patch_dir = os.environ["PATCH_DIR"]
+          max_bytes = int(os.environ["MAX_PATCH_BYTES"])
+          max_files = int(os.environ["MAX_CHANGED_FILES"])
+
+          def fail(msg: str) -> None:
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+          if not os.path.isdir(patch_dir):
+              fail(f"Artifact directory does not exist: {patch_dir}")
+
+          entries = sorted(os.listdir(patch_dir))
+          if entries != ["changes.patch"]:
+              fail(f"Unexpected artifact contents: {entries!r} (expected only ['changes.patch']).")
+
+          patch_path = os.path.join(patch_dir, "changes.patch")
+          if os.path.islink(patch_path) or not os.path.isfile(patch_path):
+              fail("Patch artifact must be a regular file, not a symlink or directory.")
+
+          raw = open(patch_path, "rb").read()
+          if len(raw) == 0:
+              fail("Patch artifact is empty.")
+          if len(raw) > max_bytes:
+              fail(f"Patch size {len(raw)} bytes exceeds maximum allowed {max_bytes} bytes.")
+          if b"\x00" in raw:
+              fail("Patch contains NUL bytes and is rejected as binary/unsafe content.")
+
+          try:
+              text = raw.decode("utf-8", errors="strict")
+          except UnicodeDecodeError as exc:
+              fail(f"Patch is not valid UTF-8 text: {exc}")
+
+          ALLOWED_MODES = {"100644", "100755"}
+          FORBIDDEN_PREFIXES = (
+              ".github/workflows",
+              ".github/actions",
+          )
+          FORBIDDEN_EXACT = {
+              ".git",
+              ".gitmodules",
+              ".gitattributes",
+              ".github/codeowners",
+          }
+
+          def unquote_git_path(p: str) -> str:
+              if len(p) >= 2 and p[0] == '"' and p[-1] == '"':
+                  inner = p[1:-1]
+                  out = bytearray()
+                  i = 0
+                  while i < len(inner):
+                      ch = inner[i]
+                      if ch == "\\":
+                          i += 1
+                          if i >= len(inner):
+                              fail(f"Malformed escaped path in patch: {p!r}")
+                          esc = inner[i]
+                          if esc in "01234567":
+                              oct_digits = inner[i : i + 3]
+                              if len(oct_digits) != 3 or any(c not in "01234567" for c in oct_digits):
+                                  fail(f"Malformed octal escape in path: {p!r}")
+                              out.append(int(oct_digits, 8))
+                              i += 3
+                          elif esc == '"':
+                              out.append(ord('"'))
+                              i += 1
+                          elif esc == "\\":
+                              out.append(ord("\\"))
+                              i += 1
+                          else:
+                              fail(f"Disallowed escape sequence '\\{esc}' in patch path: {p!r}")
+                      else:
+                          out.extend(ch.encode("utf-8"))
+                          i += 1
+                  try:
+                      return out.decode("utf-8", errors="strict")
+                  except UnicodeDecodeError as exc:
+                      fail(f"Invalid UTF-8 in quoted patch path {p!r}: {exc}")
+              return p
+
+          def validate_repo_path(path: str, *, allow_dev_null: bool = False) -> None:
+              if allow_dev_null and path == "/dev/null":
+                  return
+              if not path:
+                  fail("Empty path found in patch.")
+              if path.startswith("/") or path.startswith("~") or "\\" in path:
+                  fail(f"Unsafe path rejected: {path!r}")
+              if any(ord(c) < 32 or ord(c) == 127 for c in path):
+                  fail(f"Control character in path rejected: {path!r}")
+
+              parts = path.split("/")
+              if any(part in ("", ".", "..") for part in parts):
+                  fail(f"Path traversal or non-canonical segment rejected: {path!r}")
+
+              norm = posixpath.normpath(path)
+              if norm != path or norm.startswith("..") or norm.startswith("/"):
+                  fail(f"Non-normalized path rejected: {path!r}")
+
+              lower_parts = [part.lower() for part in parts]
+              if ".git" in lower_parts:
+                  fail(f"Modification of .git internals is forbidden: {path!r}")
+
+              lower_norm = norm.lower()
+              if lower_norm in FORBIDDEN_EXACT:
+                  fail(f"Modification of protected file is forbidden: {path!r}")
+
+              for prefix in FORBIDDEN_PREFIXES:
+                  if lower_norm == prefix or lower_norm.startswith(prefix + "/"):
+                      fail(f"Modification under protected path '{prefix}/' is forbidden: {path!r}")
+
+          def strip_ab_prefix(path: str, expected_prefix: str) -> str:
+              if path == "/dev/null":
+                  return path
+              if not path.startswith(expected_prefix):
+                  fail(f"Unexpected diff path prefix in {path!r}; expected {expected_prefix!r}.")
+              return path[len(expected_prefix) :]
+
+          hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+          mode_re = re.compile(r"^(?:old|new|new file|deleted file) mode (\d+)$")
+
+          lines = text.splitlines()
+          in_hunk = False
+          old_rem = 0
+          new_rem = 0
+          diff_sections = 0
+
+          for lineno, line in enumerate(lines, start=1):
+              if in_hunk:
+                  if line.startswith(" "):
+                      old_rem -= 1
+                      new_rem -= 1
+                  elif line.startswith("-"):
+                      old_rem -= 1
+                  elif line.startswith("+"):
+                      new_rem -= 1
+                  elif line == r"\ No newline at end of file":
+                      pass
+                  else:
+                      fail(f"Unexpected line inside diff hunk at line {lineno}.")
+
+                  if old_rem < 0 or new_rem < 0:
+                      fail(f"Malformed diff hunk counts at line {lineno}.")
+                  if old_rem == 0 and new_rem == 0:
+                      in_hunk = False
+                  continue
+
+              if line.startswith("diff --git "):
+                  diff_sections += 1
+                  continue
+              if line == "GIT binary patch" or (line.startswith("Binary files ") and line.endswith(" differ")):
+                  fail(f"Binary patch content is forbidden (line {lineno}).")
+              m_mode = mode_re.match(line)
+              if m_mode:
+                  mode = m_mode.group(1)
+                  if mode not in ALLOWED_MODES:
+                      fail(f"Disallowed file mode '{mode}' at line {lineno} (symlinks/submodules/special modes forbidden).")
+                  continue
+              if line.startswith("--- "):
+                  raw_p = line[4:].split("\t", 1)[0]
+                  p = unquote_git_path(raw_p)
+                  validate_repo_path(strip_ab_prefix(p, "a/"), allow_dev_null=True)
+                  continue
+              if line.startswith("+++ "):
+                  raw_p = line[4:].split("\t", 1)[0]
+                  p = unquote_git_path(raw_p)
+                  validate_repo_path(strip_ab_prefix(p, "b/"), allow_dev_null=True)
+                  continue
+              if line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+                  raw_p = line.split(" ", 2)[2]
+                  validate_repo_path(unquote_git_path(raw_p))
+                  continue
+              m_hunk = hunk_re.match(line)
+              if m_hunk:
+                  old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+                  new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+                  in_hunk = (old_rem > 0 or new_rem > 0)
+                  continue
+              if line.startswith(("index ", "similarity index ", "dissimilarity index ")):
+                  continue
+              if line == r"\ No newline at end of file":
+                  continue
+              fail(f"Unexpected diff header or garbage outside hunk at line {lineno}: {line[:80]!r}")
+
+          if in_hunk:
+              fail("Truncated diff hunk at end of patch.")
+          if diff_sections == 0:
+              fail("Patch does not contain any valid 'diff --git' sections.")
+
+          # Second validation layer using git's own patch parser (prevents parser differentials).
+          git_base = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.symlinks=false", "-c", "core.fsmonitor=false"]
+
+          numstat = subprocess.run(
+              git_base + ["apply", "--numstat", "-z", patch_path],
+              capture_output=True,
+              check=False,
+          )
+          if numstat.returncode != 0:
+              fail(f"git apply --numstat failed: {numstat.stderr.decode('utf-8', errors='replace').strip()}")
+
+          tokens = numstat.stdout.split(b"\x00")
+          if tokens and tokens[-1] == b"":
+              tokens.pop()
+
+          parsed_paths = set()
+          idx = 0
+          while idx < len(tokens):
+              entry = tokens[idx].decode("utf-8", errors="strict")
+              parts = entry.split("\t", 2)
+              if len(parts) != 3:
+                  fail(f"Unexpected git apply --numstat record: {entry!r}")
+              added, deleted, path_field = parts
+              if added == "-" or deleted == "-":
+                  fail("Binary change detected by git apply --numstat.")
+              if path_field == "":
+                  if idx + 2 >= len(tokens):
+                      fail("Malformed rename record in git apply --numstat.")
+                  old_p = tokens[idx + 1].decode("utf-8", errors="strict")
+                  new_p = tokens[idx + 2].decode("utf-8", errors="strict")
+                  validate_repo_path(old_p)
+                  validate_repo_path(new_p)
+                  parsed_paths.add(old_p)
+                  parsed_paths.add(new_p)
+                  idx += 3
+              else:
+                  validate_repo_path(path_field)
+                  parsed_paths.add(path_field)
+                  idx += 1
+
+          if not parsed_paths:
+              fail("git apply --numstat reported zero modified files.")
+          if len(parsed_paths) > max_files:
+              fail(f"Patch touches {len(parsed_paths)} files, exceeding maximum allowed ({max_files}).")
+
+          summary = subprocess.run(
+              git_base + ["apply", "--summary", patch_path],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if summary.returncode != 0:
+              fail(f"git apply --summary failed: {summary.stderr.strip()}")
+          for sline in summary.stdout.splitlines():
+              m = re.search(r"\bmode (\d{6})\b", sline)
+              if m and m.group(1) not in ALLOWED_MODES:
+                  fail(f"Disallowed file mode reported by git apply --summary: {sline!r}")
+
+          check = subprocess.run(
+              git_base + ["apply", "--check", "--index", patch_path],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if check.returncode != 0:
+              fail(f"Patch failed clean git apply --check: {check.stderr.strip()}")
+
+          print(f"Patch validated cleanly: {len(raw)} bytes across {len(parsed_paths)} file(s).")
+          PY
+
+      - name: Apply validated patch and re-verify staged index
+        env:
+          PATCH_FILE: ${{ runner.temp }}/downloaded-patch/changes.patch
+          MAX_CHANGED_FILES: "50"
+        run: |
+          set -euo pipefail
+
+          git \
+            -c core.hooksPath=/dev/null \
+            -c core.symlinks=false \
+            -c core.autocrlf=false \
+            -c core.fsmonitor=false \
+            apply --index "${PATCH_FILE}"
+
+          python3 -I - <<'PY'
+          import os
+          import posixpath
+          import subprocess
+          import sys
+
+          max_files = int(os.environ["MAX_CHANGED_FILES"])
+
+          def fail(msg: str) -> None:
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+          untracked = subprocess.run(
+              ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-uall"],
+              capture_output=True,
+              text=True,
+              check=True,
+          ).stdout.splitlines()
+          if any(line.startswith("?? ") for line in untracked):
+              fail("Unexpected untracked files detected after applying patch.")
+
+          raw_diff = subprocess.run(
+              ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "diff", "--cached", "--raw", "--no-renames", "-z"],
+              capture_output=True,
+              check=True,
+          ).stdout
+          tokens = raw_diff.split(b"\x00")
+          if tokens and tokens[-1] == b"":
+              tokens.pop()
+
+          if len(tokens) == 0 or len(tokens) % 2 != 0:
+              fail("Staged index diff is empty or malformed after applying patch.")
+
+          changed_files = 0
+          for i in range(0, len(tokens), 2):
+              meta = tokens[i].decode("utf-8", errors="strict")
+              path = tokens[i + 1].decode("utf-8", errors="strict")
+              # Format: ":<oldmode> <newmode> <oldsha> <newsha> <status>"
+              fields = meta.lstrip(":").split()
+              if len(fields) < 5:
+                  fail(f"Unexpected staged diff metadata: {meta!r}")
+              new_mode = fields[1]
+              if new_mode not in {"000000", "100644", "100755"}:
+                  fail(f"Forbidden staged mode {new_mode!r} for path {path!r}.")
+
+              norm = posixpath.normpath(path)
+              lower = norm.lower()
+              parts_lower = [p.lower() for p in path.split("/")]
+              if (
+                  norm != path
+                  or ".." in parts_lower
+                  or ".git" in parts_lower
+                  or lower == ".github/workflows"
+                  or lower.startswith(".github/workflows/")
+                  or lower == ".github/actions"
+                  or lower.startswith(".github/actions/")
+                  or lower in {".gitmodules", ".gitattributes", ".github/codeowners"}
+              ):
+                  fail(f"Post-apply check rejected forbidden staged path: {path!r}")
+
+              if os.path.islink(path):
+                  fail(f"Symlink detected in working tree after patch apply: {path!r}")
+
+              changed_files += 1
+
+          if changed_files == 0 or changed_files > max_files:
+              fail(f"Staged file count {changed_files} is outside allowed bounds (1..{max_files}).")
+
+          print(f"Post-apply staged index verified: {changed_files} file(s).")
+          PY
+
+      - name: Create scoped GitHub App installation token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Commit and push exclusive branch as GitHub App
+        id: publish-branch
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          ISSUE_NUMBER: ${{ steps.issue.outputs.number }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${APP_TOKEN}" || -z "${APP_SLUG}" ]]; then
+            echo "::error::GitHub App token or app-slug output is missing."
+            exit 1
+          fi
+
+          branch_name="agent/issue-${ISSUE_NUMBER}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [[ "${branch_name}" == "main" || ! "${branch_name}" =~ ^agent/issue-[1-9][0-9]*-[0-9]+-[0-9]+$ ]]; then
+            echo "::error::Invalid publication branch name: ${branch_name}"
+            exit 1
+          fi
+
+          if git show-ref --verify --quiet "refs/heads/${branch_name}"; then
+            echo "::error::Local branch '${branch_name}' already exists; aborting."
+            exit 1
+          fi
+
+          auth_b64="$(printf 'x-access-token:%s' "${APP_TOKEN}" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth_b64}"
+
+          existing_remote_ref="$(
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL%/}/.extraHeader" \
+            GIT_CONFIG_VALUE_0="Authorization: basic ${auth_b64}" \
+            git ls-remote --heads origin "refs/heads/${branch_name}"
+          )"
+          if [[ -n "${existing_remote_ref}" ]]; then
+            echo "::error::Remote branch '${branch_name}' already exists on origin; aborting."
+            exit 1
+          fi
+
+          bot_login="${APP_SLUG}[bot]"
+          bot_id="$(
+            GH_TOKEN="${APP_TOKEN}" gh api "users/${bot_login}" --jq '.id' 2>/dev/null || true
+          )"
+          if [[ "${bot_id}" =~ ^[1-9][0-9]*$ ]]; then
+            bot_email="${bot_id}+${bot_login}@users.noreply.github.com"
+          else
+            bot_email="${bot_login}@users.noreply.github.com"
+          fi
+
+          git -c core.hooksPath=/dev/null -c core.symlinks=false -c core.fsmonitor=false switch -c "${branch_name}"
+          git -c core.hooksPath=/dev/null \
+            -c core.symlinks=false \
+            -c core.fsmonitor=false \
+            -c user.name="${bot_login}" \
+            -c user.email="${bot_email}" \
+            commit --no-verify -m "feat: implement issue #${ISSUE_NUMBER}"
+
+          head_sha="$(git rev-parse HEAD)"
+          if [[ ! "${head_sha}" =~ ^[0-9a-f]{40}$ || "${head_sha}" == "${GITHUB_SHA}" ]]; then
+            echo "::error::Failed to produce a new commit SHA (got '${head_sha}')."
+            exit 1
+          fi
+
+          GIT_TERMINAL_PROMPT=0 \
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL%/}/.extraHeader" \
+          GIT_CONFIG_VALUE_0="Authorization: basic ${auth_b64}" \
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false push --force-with-lease="refs/heads/${branch_name}:" origin "HEAD:refs/heads/${branch_name}"
+
+          {
+            echo "branch=${branch_name}"
+            echo "head_sha=${head_sha}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Open Pull Request as GitHub App
+        id: create-pr
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          ISSUE_NUMBER: ${{ steps.issue.outputs.number }}
+          ISSUE_TITLE: ${{ steps.issue.outputs.title }}
+          BRANCH_NAME: ${{ steps.publish-branch.outputs.branch }}
+          HEAD_SHA: ${{ steps.publish-branch.outputs.head_sha }}
+          TRIGGER_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+
+          pr_title="Implement issue #${ISSUE_NUMBER}: ${ISSUE_TITLE}"
+          pr_body="$(cat <<EOF
+          Closes #${ISSUE_NUMBER}
+
+          Cambios generados automáticamente para la issue #${ISSUE_NUMBER} y publicados por la GitHub App tras superar las comprobaciones y la validación del parche.
+
+          Lanzado-por: @${TRIGGER_ACTOR}
+
+          > Nota: \`Lanzado-por\` y el texto de esta PR son únicamente informativos. La evidencia verificable de esta publicación se emite como attestation firmada por GitHub Actions para el \`head_sha\` publicado.
+          EOF
+          )"
+
+          jq -n \
+            --arg title "${pr_title}" \
+            --arg head "${BRANCH_NAME}" \
+            --arg base "main" \
+            --arg body "${pr_body}" \
+            '{title: $title, head: $head, base: $base, body: $body}' \
+            > "${RUNNER_TEMP}/create-pr-payload.json"
+
+          gh api \
+            --method POST \
+            "repos/${GITHUB_REPOSITORY}/pulls" \
+            --input "${RUNNER_TEMP}/create-pr-payload.json" \
+            > "${RUNNER_TEMP}/created-pr.json"
+
+          pr_number="$(jq -er '.number' "${RUNNER_TEMP}/created-pr.json")"
+          pr_url="$(jq -er '.html_url' "${RUNNER_TEMP}/created-pr.json")"
+          pr_head_sha="$(jq -er '.head.sha' "${RUNNER_TEMP}/created-pr.json")"
+
+          if [[ ! "${pr_number}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid PR number returned by GitHub API: ${pr_number}"
+            exit 1
+          fi
+
+          if [[ "${pr_head_sha}" != "${HEAD_SHA}" ]]; then
+            echo "::error::Published PR head SHA (${pr_head_sha}) does not match pushed commit (${HEAD_SHA})."
+            exit 1
+          fi
+
+          {
+            echo "pr_number=${pr_number}"
+            echo "pr_url=${pr_url}"
+            echo "head_sha=${pr_head_sha}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Prepare verifiable traceability subject and predicate
+        id: traceability
+        env:
+          REPOSITORY_ID: ${{ github.repository_id }}
+          ISSUE_NUMBER: ${{ steps.issue.outputs.number }}
+          PR_NUMBER: ${{ steps.create-pr.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.create-pr.outputs.head_sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+
+          trace_dir="${RUNNER_TEMP}/traceability"
+          mkdir -p "${trace_dir}"
+
+          subject_file="${trace_dir}/pr-head-subject.json"
+          predicate_file="${trace_dir}/pr-publication-predicate.json"
+
+          # Canonical deterministic subject computable by any downstream PR workflow
+          # solely from immutable GitHub PR event metadata (no editable PR text).
+          jq -cS -n \
+            --argjson repository_id "${REPOSITORY_ID}" \
+            --argjson pr_number "${PR_NUMBER}" \
+            --arg head_sha "${HEAD_SHA}" \
+            '{head_sha: $head_sha, pr_number: $pr_number, repository_id: $repository_id}' \
+            > "${subject_file}"
+
+          # Protected traceability predicate generated exclusively by the publisher job.
+          jq -cS -n \
+            --argjson repository_id "${REPOSITORY_ID}" \
+            --argjson issue_number "${ISSUE_NUMBER}" \
+            --argjson pr_number "${PR_NUMBER}" \
+            --arg head_sha "${HEAD_SHA}" \
+            --argjson run_id "${RUN_ID}" \
+            --argjson run_attempt "${RUN_ATTEMPT}" \
+            '{
+              repository_id: $repository_id,
+              issue_number: $issue_number,
+              pr_number: $pr_number,
+              head_sha: $head_sha,
+              run_id: $run_id,
+              run_attempt: $run_attempt
+            }' \
+            > "${predicate_file}"
+
+          subject_sha256="$(sha256sum "${subject_file}" | awk '{print $1}')"
+
+          {
+            echo "subject_path=${subject_file}"
+            echo "predicate_path=${predicate_file}"
+            echo "subject_sha256=${subject_sha256}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Generate signed publication attestation
+        id: attest-pr
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.traceability.outputs.subject_path }}
+          predicate-type: https://factory-campus.devexpert.io/attestations/issue-to-pr/v1
+          predicate-path: ${{ steps.traceability.outputs.predicate_path }}
+          push-to-registry: false
+          create-storage-record: false
+          show-summary: true
+
+      - name: Publish run traceability summary
+        if: ${{ always() }}
+        env:
+          REPOSITORY_ID: ${{ github.repository_id }}
+          ISSUE_NUMBER: ${{ steps.issue.outputs.number }}
+          BRANCH_NAME: ${{ steps.publish-branch.outputs.branch }}
+          HEAD_SHA: ${{ steps.create-pr.outputs.head_sha }}
+          PR_NUMBER: ${{ steps.create-pr.outputs.pr_number }}
+          PR_URL: ${{ steps.create-pr.outputs.pr_url }}
+          SUBJECT_SHA256: ${{ steps.traceability.outputs.subject_sha256 }}
+          ATTESTATION_ID: ${{ steps.attest-pr.outputs.attestation-id }}
+          ATTESTATION_URL: ${{ steps.attest-pr.outputs.attestation-url }}
+        run: |
+          set -euo pipefail
+
+          {
+            echo "## Publication & Traceability Summary"
+            echo ""
+            echo "| Campo | Valor |"
+            echo "| --- | --- |"
+            echo "| \`repository_id\` | \`${REPOSITORY_ID}\` |"
+            echo "| \`issue_number\` | \`${ISSUE_NUMBER:-n/a}\` |"
+            echo "| \`pr_number\` | \`${PR_NUMBER:-n/a}\` |"
+            echo "| \`pr_url\` | ${PR_URL:-n/a} |"
+            echo "| \`branch\` | \`${BRANCH_NAME:-n/a}\` |"
+            echo "| \`head_sha\` | \`${HEAD_SHA:-n/a}\` |"
+            echo "| \`run_id\` | \`${GITHUB_RUN_ID}\` |"
+            echo "| \`run_attempt\` | \`${GITHUB_RUN_ATTEMPT}\` |"
+            echo "| \`subject_sha256\` | \`${SUBJECT_SHA256:-n/a}\` |"
+            echo "| \`attestation_id\` | \`${ATTESTATION_ID:-n/a}\` |"
+            echo "| \`attestation_url\` | ${ATTESTATION_URL:-n/a} |"
           } >> "${GITHUB_STEP_SUMMARY}"
