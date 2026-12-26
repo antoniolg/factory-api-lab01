@@ -298,6 +298,182 @@ func TestFullRefundRevokesEnrollmentAndBlocksRepeat(t *testing.T) {
 	}
 }
 
+func insertTestPaidOrder(t *testing.T, conn *sql.DB, id, orderNumber, userID, courseID, editionID string, paidCents int64) {
+	t.Helper()
+	ctx := context.Background()
+	now := "2027-02-22T12:00:00Z"
+	if _, err := conn.ExecContext(ctx, `
+		INSERT INTO orders (
+			id, order_number, user_id, course_id, edition_id,
+			payment_plan, subtotal_cents, discount_cents, surcharge_cents,
+			total_cents, paid_cents, refunded_cents, currency, status,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, 'single', ?, 0, 0, ?, ?, 0, 'EUR', 'paid', ?, ?)
+	`, id, orderNumber, userID, courseID, editionID, paidCents, paidCents, paidCents, now, now); err != nil {
+		t.Fatalf("insert test order %s: %v", id, err)
+	}
+	if _, err := conn.ExecContext(ctx, `
+		INSERT INTO enrollments (
+			id, user_id, course_id, edition_id, order_id, status, progress_percent, enrolled_at
+		) VALUES (?, ?, ?, ?, ?, 'active', 0, ?)
+	`, "enr_"+id, userID, courseID, editionID, id, now); err != nil {
+		t.Fatalf("insert test enrollment for %s: %v", id, err)
+	}
+}
+
+func TestPartialRefundFlowIdempotencyAndExhaustion(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2027, 2, 22, 12, 0, 0, 0, time.UTC)
+	svc, outbox, conn := setupBilling(t, now)
+
+	// A 100,00 € paid order admits a 30,00 € partial refund, retaining 70,00 € refundable.
+	insertTestPaidOrder(t, conn, "ord_test_100", "FC-ORD-2027-0100", "usr_student_ana", "crs_go_backend", "ed_go_2027_q1", 10000)
+	insertTestPaidOrder(t, conn, "ord_test_200", "FC-ORD-2027-0200", "usr_student_sofia", "crs_sql_perf", "ed_sql_2027_q1", 5000)
+
+	detail, err := svc.PartialRefund(ctx, billing.PartialRefundRequest{
+		OrderID:        "ord_test_100",
+		AmountCents:    3000,
+		IdempotencyKey: "refund-key-1",
+		Reason:         "Devolución parcial acordada",
+		ActorID:        "usr_admin_campus",
+	})
+	if err != nil {
+		t.Fatalf("PartialRefund 3000 failed: %v", err)
+	}
+	if detail.RefundedCents != 3000 || detail.RefundableCents != 7000 || detail.Status != billing.OrderStatusPaid {
+		t.Fatalf("unexpected state after 30 EUR refund: %+v", detail.OrderSummary)
+	}
+
+	// Replaying the same key and amount as a different admin is idempotent.
+	replayed, err := svc.PartialRefund(ctx, billing.PartialRefundRequest{
+		OrderID:        "ord_test_100",
+		AmountCents:    3000,
+		IdempotencyKey: "refund-key-1",
+		ActorID:        "usr_admin_other",
+	})
+	if err != nil {
+		t.Fatalf("idempotent replay failed: %v", err)
+	}
+	if replayed.RefundedCents != 3000 || replayed.RefundableCents != 7000 {
+		t.Fatalf("replay must not duplicate refund: %+v", replayed.OrderSummary)
+	}
+	var refundCount int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM refunds WHERE order_id = 'ord_test_100' AND idempotency_key = 'refund-key-1'`).Scan(&refundCount); err != nil || refundCount != 1 {
+		t.Fatalf("expected 1 refund row for idempotent key, got %d err=%v", refundCount, err)
+	}
+
+	// Same key on the same order with a different amount is a conflict.
+	_, err = svc.PartialRefund(ctx, billing.PartialRefundRequest{
+		OrderID:        "ord_test_100",
+		AmountCents:    2000,
+		IdempotencyKey: "refund-key-1",
+		ActorID:        "usr_admin_campus",
+	})
+	if !errors.Is(err, billing.ErrRefundIdempotencyConflict) {
+		t.Fatalf("expected ErrRefundIdempotencyConflict, got %v", err)
+	}
+
+	// The same key may be reused on a different order.
+	otherOrder, err := svc.PartialRefund(ctx, billing.PartialRefundRequest{
+		OrderID:        "ord_test_200",
+		AmountCents:    3000,
+		IdempotencyKey: "refund-key-1",
+		ActorID:        "usr_admin_campus",
+	})
+	if err != nil {
+		t.Fatalf("same key on different order failed: %v", err)
+	}
+	if otherOrder.RefundedCents != 3000 || otherOrder.RefundableCents != 2000 {
+		t.Fatalf("unexpected state for second order: %+v", otherOrder.OrderSummary)
+	}
+
+	// Negative, zero, and above-balance amounts are rejected.
+	for _, amount := range []int64{-1, 0, 7001} {
+		_, err := svc.PartialRefund(ctx, billing.PartialRefundRequest{
+			OrderID:        "ord_test_100",
+			AmountCents:    amount,
+			IdempotencyKey: "invalid-amount-key",
+			ActorID:        "usr_admin_campus",
+		})
+		if !errors.Is(err, billing.ErrValidation) {
+			t.Fatalf("amount %d: expected ErrValidation, got %v", amount, err)
+		}
+	}
+
+	// Several partial refunds are allowed until the paid amount is exhausted.
+	exhausted, err := svc.PartialRefund(ctx, billing.PartialRefundRequest{
+		OrderID:        "ord_test_100",
+		AmountCents:    7000,
+		IdempotencyKey: "refund-key-2",
+		ActorID:        "usr_admin_campus",
+	})
+	if err != nil {
+		t.Fatalf("second partial refund failed: %v", err)
+	}
+	if exhausted.RefundedCents != 10000 || exhausted.RefundableCents != 0 || exhausted.Status != billing.OrderStatusRefunded {
+		t.Fatalf("expected exhausted refunded order, got %+v", exhausted.OrderSummary)
+	}
+	var enrStatus string
+	if err := conn.QueryRowContext(ctx, `SELECT status FROM enrollments WHERE order_id = 'ord_test_100'`).Scan(&enrStatus); err != nil || enrStatus != "revoked" {
+		t.Fatalf("expected enrollment revoked when balance exhausted, got %q err=%v", enrStatus, err)
+	}
+
+	// Replaying the exhausting key stays idempotent even after status=refunded.
+	replayExhausted, err := svc.PartialRefund(ctx, billing.PartialRefundRequest{
+		OrderID:        "ord_test_100",
+		AmountCents:    7000,
+		IdempotencyKey: "refund-key-2",
+		ActorID:        "usr_admin_campus",
+	})
+	if err != nil || replayExhausted.RefundedCents != 10000 || replayExhausted.Status != billing.OrderStatusRefunded {
+		t.Fatalf("idempotent replay after exhaustion failed: detail=%+v err=%v", replayExhausted, err)
+	}
+
+	// A new key after exhaustion is rejected as non-refundable.
+	if _, err := svc.PartialRefund(ctx, billing.PartialRefundRequest{
+		OrderID:        "ord_test_100",
+		AmountCents:    1,
+		IdempotencyKey: "refund-key-3",
+		ActorID:        "usr_admin_campus",
+	}); !errors.Is(err, billing.ErrOrderNotRefundable) {
+		t.Fatalf("expected ErrOrderNotRefundable after exhaustion, got %v", err)
+	}
+
+	// Idempotent replays did not create duplicate outbox events.
+	var outboxCount int
+	if err := conn.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM notifications_outbox
+		WHERE event_type = 'order.refunded' AND json_extract(payload_json, '$.order_id') = 'ord_test_100'
+	`).Scan(&outboxCount); err != nil || outboxCount != 2 {
+		t.Fatalf("expected 2 order.refunded outbox events for ord_test_100, got %d err=%v", outboxCount, err)
+	}
+	items, _, err := outbox.List(ctx, notifications.ListFilter{EventType: notifications.EventOrderRefunded, Limit: 100})
+	if err != nil || len(items) == 0 {
+		t.Fatalf("expected outbox items, got %d err=%v", len(items), err)
+	}
+}
+
+func TestFullRefundAfterPartialRefundPreservesExistingBehavior(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2027, 2, 22, 12, 0, 0, 0, time.UTC)
+	svc, _, _ := setupBilling(t, now)
+
+	if _, err := svc.PartialRefund(ctx, billing.PartialRefundRequest{
+		OrderID:        "ord_001",
+		AmountCents:    5000,
+		IdempotencyKey: "partial-before-full",
+		ActorID:        "usr_admin_campus",
+	}); err != nil {
+		t.Fatalf("partial refund failed: %v", err)
+	}
+	if _, err := svc.Refund(ctx, billing.FullRefundRequest{
+		OrderID: "ord_001",
+		ActorID: "usr_admin_campus",
+	}); !errors.Is(err, billing.ErrOrderNotRefundable) {
+		t.Fatalf("existing full refund eligibility must remain unchanged after partial refund, got %v", err)
+	}
+}
+
 func TestCouponValidationRulePriorityOrder(t *testing.T) {
 	now := time.Date(2027, 2, 22, 12, 0, 0, 0, time.UTC)
 	past := now.Add(-time.Hour)

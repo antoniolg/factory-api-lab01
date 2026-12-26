@@ -285,6 +285,8 @@ func (s *Server) writeBillingError(w http.ResponseWriter, r *http.Request, err e
 		writeError(w, r, http.StatusConflict, "installment_not_payable", "La cuota indicada no se encuentra en estado programado.", nil)
 	case errors.Is(err, billing.ErrOrderNotRefundable):
 		writeError(w, r, http.StatusConflict, "order_not_refundable", "El pedido no admite reembolso en su estado actual.", nil)
+	case errors.Is(err, billing.ErrRefundIdempotencyConflict):
+		writeError(w, r, http.StatusConflict, "idempotency_conflict", "La clave de idempotencia ya se utilizó en este pedido con un importe diferente.", nil)
 	default:
 		writeError(w, r, http.StatusInternalServerError, "internal_error", "Error interno del servidor.", nil)
 	}

@@ -774,6 +774,172 @@ func (s *Store) FullRefund(ctx context.Context, orderID, reason, actorID string,
 	return tx.Commit()
 }
 
+// PartialRefund executes an atomic, idempotent partial refund in SQLite.
+// Idempotency is scoped to (order_id, idempotency_key). Replaying the same
+// key and amount is a no-op; replaying the key with another amount conflicts.
+func (s *Store) PartialRefund(ctx context.Context, orderID string, amountCents int64, idempotencyKey, reason, actorID string, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin partial refund tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingAmount int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT amount_cents FROM refunds
+		WHERE order_id = ? AND idempotency_key = ?
+	`, orderID, idempotencyKey).Scan(&existingAmount)
+	if err == nil {
+		if existingAmount != amountCents {
+			return ErrRefundIdempotencyConflict
+		}
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("load idempotent refund: %w", err)
+	}
+
+	var order Order
+	var buyerName, buyerEmail string
+	err = tx.QueryRowContext(ctx, `
+		SELECT o.id, o.order_number, o.user_id, o.edition_id, o.paid_cents, o.refunded_cents, o.status,
+		       u.full_name, u.email
+		FROM orders o
+		JOIN users u ON u.id = o.user_id
+		WHERE o.id = ?
+	`, orderID).Scan(
+		&order.ID, &order.OrderNumber, &order.UserID, &order.EditionID,
+		&order.PaidCents, &order.RefundedCents, &order.Status,
+		&buyerName, &buyerEmail,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrOrderNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("load order for partial refund: %w", err)
+	}
+
+	if !order.CanPartiallyRefund() {
+		return ErrOrderNotRefundable
+	}
+	refundable := order.RefundableCents()
+	if amountCents > refundable {
+		return &ValidationError{
+			Message: "El importe del reembolso supera el saldo reembolsable.",
+			Details: map[string]any{
+				"refundable_cents":       refundable,
+				"requested_amount_cents": amountCents,
+			},
+		}
+	}
+
+	nowStr := now.UTC().Format(time.RFC3339)
+	refundID := "ref_" + randHex(6)
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO refunds (id, order_id, amount_cents, idempotency_key, reason, actor_id, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, refundID, order.ID, amountCents, idempotencyKey, reason, actorID, nowStr); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return ErrRefundIdempotencyConflict
+		}
+		return fmt.Errorf("insert refund: %w", err)
+	}
+
+	newRefunded := order.RefundedCents + amountCents
+	exhausted := newRefunded >= order.PaidCents
+	if exhausted {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE orders
+			SET status = 'refunded', refunded_cents = ?, refund_reason = ?, refunded_at = ?, updated_at = ?
+			WHERE id = ?
+		`, newRefunded, reason, nowStr, nowStr, order.ID); err != nil {
+			return fmt.Errorf("update fully refunded order: %w", err)
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE payment_installments SET status = 'refunded' WHERE order_id = ? AND status = 'paid'
+		`, order.ID); err != nil {
+			return fmt.Errorf("mark paid installments refunded: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE payment_installments SET status = 'cancelled' WHERE order_id = ? AND status = 'scheduled'
+		`, order.ID); err != nil {
+			return fmt.Errorf("cancel scheduled installments: %w", err)
+		}
+
+		res, err := tx.ExecContext(ctx, `
+			UPDATE enrollments
+			SET status = 'revoked', revoked_at = ?
+			WHERE order_id = ? AND status != 'revoked'
+		`, nowStr, order.ID)
+		if err != nil {
+			return fmt.Errorf("revoke enrollment: %w", err)
+		}
+		if affected, _ := res.RowsAffected(); affected > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE editions
+				SET enrolled_count = MAX(0, enrolled_count - 1)
+				WHERE id = ?
+			`, order.EditionID); err != nil {
+				return fmt.Errorf("decrement edition enrolled_count: %w", err)
+			}
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE orders
+			SET refunded_cents = ?, updated_at = ?
+			WHERE id = ?
+		`, newRefunded, nowStr, order.ID); err != nil {
+			return fmt.Errorf("update partially refunded order: %w", err)
+		}
+	}
+
+	remaining := order.PaidCents - newRefunded
+	if remaining < 0 {
+		remaining = 0
+	}
+	uid := order.UserID
+	subject := fmt.Sprintf("Reembolso parcial confirmado · Pedido %s", order.OrderNumber)
+	body := fmt.Sprintf(
+		"Hola %s, hemos procesado un reembolso parcial de %s correspondiente al pedido %s. Importe reembolsado total: %s. Saldo reembolsable restante: %s. Motivo: %s.",
+		buyerName, FormatCentsES(amountCents), order.OrderNumber, FormatCentsES(newRefunded), FormatCentsES(remaining), reason,
+	)
+	if exhausted {
+		subject = fmt.Sprintf("Reembolso confirmado · Pedido %s", order.OrderNumber)
+		body = fmt.Sprintf(
+			"Hola %s, hemos procesado el reembolso total de %s correspondiente al pedido %s. Motivo: %s. La matrícula asociada ha sido revocada.",
+			buyerName, FormatCentsES(newRefunded), order.OrderNumber, reason,
+		)
+	}
+	_, err = s.outbox.Enqueue(ctx, tx, notifications.EnqueueInput{
+		EventType:       notifications.EventOrderRefunded,
+		RecipientEmail:  buyerEmail,
+		RecipientUserID: &uid,
+		Subject:         subject,
+		Body:            body,
+		Payload: map[string]any{
+			"order_id":         order.ID,
+			"order_number":     order.OrderNumber,
+			"refund_id":        refundID,
+			"amount_cents":     amountCents,
+			"refunded_cents":   newRefunded,
+			"refundable_cents": remaining,
+			"partial":          !exhausted,
+			"idempotency_key":  idempotencyKey,
+			"reason":           reason,
+			"actor_id":         actorID,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("enqueue partial order.refunded: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit partial refund tx: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) NextOrderNumber(ctx context.Context, now time.Time) (string, error) {
 	var count int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM orders`).Scan(&count); err != nil {

@@ -29,8 +29,8 @@ func TestMigrateAndSeedIdempotent(t *testing.T) {
 	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migCount); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if migCount != 13 {
-		t.Fatalf("expected exactly 13 migrations, got %d", migCount)
+	if migCount != 14 {
+		t.Fatalf("expected exactly 14 migrations, got %d", migCount)
 	}
 
 	opts := db.SeedOptions{BcryptCost: bcrypt.MinCost}
@@ -60,6 +60,7 @@ func TestMigrateAndSeedIdempotent(t *testing.T) {
 		{"support_tickets", 3},
 		{"support_messages", 5},
 		{"notifications_outbox", 4},
+		{"refunds", 0},
 	}
 	for _, tc := range checks {
 		var got int

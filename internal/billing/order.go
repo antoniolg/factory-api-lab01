@@ -25,23 +25,24 @@ const (
 )
 
 var (
-	ErrCourseNotFound        = errors.New("course not found")
-	ErrEditionNotFound       = errors.New("edition not found")
-	ErrEditionUnavailable    = errors.New("edition unavailable")
-	ErrAlreadyEnrolled       = errors.New("already enrolled in edition")
-	ErrOrderNotFound         = errors.New("order not found")
-	ErrForbidden             = errors.New("forbidden")
-	ErrCouponNotFound        = errors.New("coupon not found")
-	ErrCouponInactive        = errors.New("coupon inactive")
-	ErrCouponExpired         = errors.New("coupon expired")
-	ErrCouponExhausted       = errors.New("coupon exhausted")
-	ErrCouponMinOrderNotMet  = errors.New("coupon minimum order not met")
-	ErrCouponAlreadyExists   = errors.New("coupon code already exists")
-	ErrPaymentDeclined       = errors.New("payment declined")
-	ErrInvalidPaymentToken   = errors.New("invalid payment token")
-	ErrInstallmentNotPayable = errors.New("installment not payable")
-	ErrOrderNotRefundable    = errors.New("order not refundable")
-	ErrValidation            = errors.New("validation error")
+	ErrCourseNotFound            = errors.New("course not found")
+	ErrEditionNotFound           = errors.New("edition not found")
+	ErrEditionUnavailable        = errors.New("edition unavailable")
+	ErrAlreadyEnrolled           = errors.New("already enrolled in edition")
+	ErrOrderNotFound             = errors.New("order not found")
+	ErrForbidden                 = errors.New("forbidden")
+	ErrCouponNotFound            = errors.New("coupon not found")
+	ErrCouponInactive            = errors.New("coupon inactive")
+	ErrCouponExpired             = errors.New("coupon expired")
+	ErrCouponExhausted           = errors.New("coupon exhausted")
+	ErrCouponMinOrderNotMet      = errors.New("coupon minimum order not met")
+	ErrCouponAlreadyExists       = errors.New("coupon code already exists")
+	ErrPaymentDeclined           = errors.New("payment declined")
+	ErrInvalidPaymentToken       = errors.New("invalid payment token")
+	ErrInstallmentNotPayable     = errors.New("installment not payable")
+	ErrOrderNotRefundable        = errors.New("order not refundable")
+	ErrRefundIdempotencyConflict = errors.New("refund idempotency conflict")
+	ErrValidation                = errors.New("validation error")
 )
 
 type ValidationError struct {
@@ -101,6 +102,12 @@ func (o Order) RefundableCents() int64 {
 func (o Order) CanFullRefund() bool {
 	return (o.Status == OrderStatusPaid || o.Status == OrderStatusPartiallyPaid) &&
 		o.PaidCents > 0 && o.RefundedCents == 0
+}
+
+// CanPartiallyRefund reports whether the order has a positive refundable balance.
+func (o Order) CanPartiallyRefund() bool {
+	return (o.Status == OrderStatusPaid || o.Status == OrderStatusPartiallyPaid) &&
+		o.RefundableCents() > 0
 }
 
 type PaymentInstallment struct {
