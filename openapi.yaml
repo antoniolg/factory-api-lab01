@@ -3,11 +3,9 @@ info:
   title: Factory Campus API
   version: 1.0.0
   description: >
-    Canonical OpenAPI 3.0.3 contract for **Factory Campus** (Día 0 pre-AI Factory baseline).
+    Canonical OpenAPI 3.0.3 contract for **Factory Campus**.
     All monetary values are represented strictly as integer `int64` cents (`*_cents`) in EUR.
     UI copy is Spanish (`es-ES`); all API, database, and code identifiers are English.
-    Partial refunds (`POST /api/v1/refunds`), coupon+installment refund prorating, and Expand & Contract
-    migrations are intentionally excluded on Día 0 and reserved for AI Factory Modules 1–4.
   contact:
     name: DevExpert · AI Factory
     url: https://devexpert.io
@@ -27,7 +25,7 @@ tags:
   - name: Learning
     description: Student enrollments, lesson progress tracking, and UTF-8 certificates
   - name: Billing
-    description: Coupon validation, checkout (single or 3 installments), order listing, installment payment, and Día 0 full refund
+    description: Coupon validation, checkout (single or 3 installments), order listing, installment payment, and full and partial refunds
   - name: Admin Billing
     description: Administrator CRUD for discount coupons
   - name: Legacy Invoicing
@@ -834,16 +832,67 @@ paths:
         "409":
           $ref: "#/components/responses/Conflict"
 
+  /api/v1/refunds:
+    post:
+      tags: [Billing]
+      operationId: partialRefundOrder
+      summary: Refund an amount from an order (admin only)
+      description: >
+        Refunds up to the amount paid minus previous refunds. Order and enrollment statuses are
+        preserved while refundable funds remain. Exhausting the balance closes the order,
+        marks paid installments as refunded, cancels scheduled installments, revokes the
+        linked enrollment, and writes an order.refunded notice.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: >
+            Scoped to order_id. Any administrator repeating a successful request
+            for the same order returns the original receipt, including its original
+            remaining balance. The record retains the administrator who made the
+            original refund. Reusing the key for the same order with a different amount
+            or reason returns 409. A different order can use the same key independently.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PartialRefundRequest"
+      responses:
+        "200":
+          description: Refund recorded or original receipt replayed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PartialRefundReceipt"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
   /api/v1/orders/{orderId}/refund:
     post:
       tags: [Billing]
       operationId: fullRefundOrder
-      summary: Execute a full refund on an order (Día 0 full refund only, admin only)
+      summary: Execute a full refund on an order (admin only)
       description: >
-        Día 0 supports **full refunds only** (`refunded_cents = paid_cents`). Transitions the order to `refunded`,
+        Requires an order with no previous refunds. Transitions the order to `refunded` (`refunded_cents = paid_cents`),
         marks paid installments as `refunded`, cancels remaining scheduled installments, revokes the linked
         enrollment, and writes an `order.refunded` notice to `notifications_outbox`.
-        Partial refunds (`POST /api/v1/refunds`) are intentionally reserved for Module 1.
       security:
         - BearerAuth: []
       parameters:
@@ -2223,6 +2272,36 @@ components:
           type: string
           description: Deterministic simulated gateway token (`tok_ok` or `tok_decline`)
           example: "tok_ok"
+
+    PartialRefundRequest:
+      type: object
+      required: [order_id, amount_cents]
+      properties:
+        order_id:
+          type: string
+          minLength: 1
+        amount_cents:
+          type: integer
+          format: int64
+          minimum: 1
+        reason:
+          type: string
+          maxLength: 500
+
+    PartialRefundReceipt:
+      type: object
+      required: [order_id, amount_cents, refundable_cents]
+      properties:
+        order_id:
+          type: string
+        amount_cents:
+          type: integer
+          format: int64
+          minimum: 1
+        refundable_cents:
+          type: integer
+          format: int64
+          minimum: 0
 
     FullRefundRequest:
       type: object
