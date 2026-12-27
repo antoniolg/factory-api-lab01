@@ -1,0 +1,622 @@
+name: Publish PR Evidence Pack
+
+on:
+  workflow_run:
+    workflows:
+      - "PR Evidence Pack"
+    types:
+      - completed
+
+permissions: {}
+
+concurrency:
+  group: publish-evidence-${{ github.event.workflow_run.head_branch || github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  publish-evidence:
+    name: Validate and publish PR Evidence Pack
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.ref_type == 'branch' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      format('{0}', github.event.workflow_run.head_repository.id) == github.repository_id &&
+      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-latest
+    environment: agent-publisher
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      pull-requests: read
+
+    steps:
+      - name: Guard execution on protected default branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_REF_TYPE}" != "branch" ]]; then
+            echo "::error::This workflow must execute from a branch (got ref_type=${GITHUB_REF_TYPE})."
+            exit 1
+          fi
+
+          default_branch="$(gh api "repos/${EXPECTED_REPO}" --jq '.default_branch')"
+          if [[ -z "${default_branch}" ]]; then
+            echo "::error::Could not determine repository default branch."
+            exit 1
+          fi
+
+          expected_ref="refs/heads/${default_branch}"
+          if [[ "${GITHUB_REF}" != "${expected_ref}" ]]; then
+            echo "::error::This workflow can only execute from the protected default branch '${expected_ref}' (got '${GITHUB_REF}')."
+            exit 1
+          fi
+
+      - name: Verify workflow_run, PR, current SHA, and attempt artifact via GitHub API
+        id: validate-context
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          EXPECTED_WORKFLOW_PATH: ".github/workflows/pr-evidence-pack.yml"
+          EXPECTED_WORKFLOW_NAME: "PR Evidence Pack"
+          MAX_ARTIFACT_ARCHIVE_BYTES: "131072"
+        run: |
+          set -euo pipefail
+
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import urllib.parse
+
+          repo = os.environ["REPOSITORY"]
+          repo_id = int(os.environ["REPOSITORY_ID"])
+          server_url = os.environ["GITHUB_SERVER_URL"].rstrip("/")
+          run_id = os.environ["RUN_ID"]
+          run_attempt = os.environ["RUN_ATTEMPT"]
+          expected_wf_path = os.environ["EXPECTED_WORKFLOW_PATH"]
+          expected_wf_name = os.environ["EXPECTED_WORKFLOW_NAME"]
+          max_archive_bytes = int(os.environ["MAX_ARTIFACT_ARCHIVE_BYTES"])
+          github_output = os.environ["GITHUB_OUTPUT"]
+
+          def fail(msg: str) -> None:
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+          def gh_api_json(endpoint: str, *, paginate: bool = False):
+              cmd = ["gh", "api"]
+              if paginate:
+                  cmd.extend(["--paginate", "--slurp"])
+              cmd.append(endpoint)
+              res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+              if res.returncode != 0:
+                  fail(f"GitHub API request failed ({endpoint}): {res.stderr.strip()}")
+              try:
+                  return json.loads(res.stdout)
+              except json.JSONDecodeError as exc:
+                  fail(f"Invalid JSON from GitHub API ({endpoint}): {exc}")
+
+          if not re.fullmatch(r"[1-9][0-9]*", run_id):
+              fail(f"Invalid workflow run id: {run_id!r}")
+          if not re.fullmatch(r"[1-9][0-9]*", run_attempt):
+              fail(f"Invalid workflow run attempt: {run_attempt!r}")
+
+          run_id_int = int(run_id)
+          run_attempt_int = int(run_attempt)
+
+          # 1. Fetch the exact workflow run attempt from GitHub API.
+          run_data = gh_api_json(f"repos/{repo}/actions/runs/{run_id_int}/attempts/{run_attempt_int}")
+
+          if run_data.get("id") != run_id_int:
+              fail(f"Run ID mismatch: expected {run_id_int}, got {run_data.get('id')!r}")
+          if run_data.get("run_attempt") != run_attempt_int:
+              fail(f"Run attempt mismatch: expected {run_attempt_int}, got {run_data.get('run_attempt')!r}")
+          if run_data.get("event") != "pull_request":
+              fail(f"Unexpected triggering event: {run_data.get('event')!r} (expected 'pull_request').")
+          if run_data.get("status") != "completed":
+              fail(f"Workflow run attempt is not completed (status={run_data.get('status')!r}).")
+
+          run_conclusion = run_data.get("conclusion")
+          if run_conclusion not in {"success", "failure"}:
+              fail(f"Workflow run conclusion {run_conclusion!r} is not eligible for evidence publication.")
+
+          expected_run_html_url = f"{server_url}/{repo}/actions/runs/{run_id_int}"
+          actual_html_url = run_data.get("html_url") or ""
+          if actual_html_url != expected_run_html_url:
+              fail(f"Unexpected workflow run html_url: {actual_html_url!r} (expected {expected_run_html_url!r}).")
+          run_attempt_url = f"{expected_run_html_url}/attempts/{run_attempt_int}"
+
+          # 2. Verify originating workflow identity (both path on run and workflow definition).
+          run_path = run_data.get("path")
+          if run_path != expected_wf_path:
+              fail(f"Unexpected source workflow path: {run_path!r} (expected {expected_wf_path!r}).")
+
+          workflow_id = run_data.get("workflow_id")
+          if not isinstance(workflow_id, int) or workflow_id <= 0:
+              fail(f"Invalid workflow_id on run: {workflow_id!r}")
+          wf_data = gh_api_json(f"repos/{repo}/actions/workflows/{workflow_id}")
+          if wf_data.get("path") != expected_wf_path or wf_data.get("name") != expected_wf_name:
+              fail(
+                  f"Workflow definition mismatch: path={wf_data.get('path')!r}, name={wf_data.get('name')!r} "
+                  f"(expected {expected_wf_path!r} / {expected_wf_name!r})."
+              )
+
+          # 3. Verify repository and reject fork runs.
+          run_repo = run_data.get("repository") or {}
+          head_repo = run_data.get("head_repository") or {}
+          if run_repo.get("id") != repo_id or run_repo.get("full_name") != repo:
+              fail(f"Run repository mismatch: {run_repo.get('full_name')!r} ({run_repo.get('id')!r}).")
+          if head_repo.get("id") != repo_id or head_repo.get("full_name") != repo:
+              fail(
+                  f"Fork or external repository PRs are rejected: "
+                  f"head_repository={head_repo.get('full_name')!r} ({head_repo.get('id')!r})."
+              )
+
+          head_sha = run_data.get("head_sha") or ""
+          head_branch = run_data.get("head_branch") or ""
+          if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+              fail(f"Invalid head_sha on workflow run: {head_sha!r}")
+          if not head_branch:
+              fail("Workflow run is missing head_branch.")
+
+          # 4. Resolve PR unambiguously and verify same-repo & current head SHA.
+          run_prs = run_data.get("pull_requests") or []
+          if len(run_prs) != 1:
+              fail(f"Ambiguous or missing PR association on workflow_run: found {len(run_prs)} PR(s), expected exactly 1.")
+
+          linked_pr = run_prs[0]
+          pr_number = linked_pr.get("number")
+          if not isinstance(pr_number, int) or pr_number <= 0:
+              fail(f"Invalid PR number in workflow_run.pull_requests: {pr_number!r}")
+
+          linked_head = linked_pr.get("head") or {}
+          linked_base = linked_pr.get("base") or {}
+          if (linked_head.get("repo") or {}).get("id") != repo_id or (linked_base.get("repo") or {}).get("id") != repo_id:
+              fail("PR linked to workflow_run does not belong strictly to this repository.")
+          if linked_head.get("sha") != head_sha:
+              fail(f"Linked PR head SHA ({linked_head.get('sha')!r}) does not match run head SHA ({head_sha!r}).")
+
+          pr_data = gh_api_json(f"repos/{repo}/pulls/{pr_number}")
+          if pr_data.get("number") != pr_number:
+              fail(f"Fetched PR number mismatch: {pr_data.get('number')!r} != {pr_number}")
+          if pr_data.get("state") != "open":
+              fail(f"PR #{pr_number} is not open (state={pr_data.get('state')!r}); refusing to publish.")
+
+          pr_base_repo = (pr_data.get("base") or {}).get("repo") or {}
+          pr_head = pr_data.get("head") or {}
+          pr_head_repo = pr_head.get("repo") or {}
+          if pr_base_repo.get("id") != repo_id or pr_base_repo.get("full_name") != repo:
+              fail(f"PR #{pr_number} base repository mismatch.")
+          if pr_head_repo.get("id") != repo_id or pr_head_repo.get("full_name") != repo:
+              fail(f"PR #{pr_number} head repository is not the same repository; fork PRs are rejected.")
+          if pr_head.get("sha") != head_sha:
+              fail(
+                  f"Stale workflow run: PR #{pr_number} current head SHA is {pr_head.get('sha')!r}, "
+                  f"but workflow_run analyzed {head_sha!r}."
+              )
+          if pr_head.get("ref") != head_branch:
+              fail(f"PR #{pr_number} head ref ({pr_head.get('ref')!r}) does not match run head_branch ({head_branch!r}).")
+
+          # Cross-check there are no multiple open PRs pointing to the same head branch/SHA.
+          owner = repo.split("/", 1)[0]
+          query = urllib.parse.urlencode({"state": "open", "head": f"{owner}:{head_branch}", "per_page": "100"})
+          open_pr_pages = gh_api_json(f"repos/{repo}/pulls?{query}", paginate=True)
+          open_prs = [item for page in open_pr_pages for item in page]
+          if len(open_prs) != 1 or open_prs[0].get("number") != pr_number:
+              fail(
+                  f"Ambiguous open PR mapping for {owner}:{head_branch}: "
+                  f"found {[p.get('number') for p in open_prs]!r}, expected only [{pr_number}]."
+              )
+
+          # 5. Verify exact artifact for the validated attempt before downloading by ID.
+          expected_artifact_name = f"pr-evidence-pack-{run_id_int}-{run_attempt_int}"
+          artifact_pages = gh_api_json(f"repos/{repo}/actions/runs/{run_id_int}/artifacts?per_page=100", paginate=True)
+          all_artifacts = []
+          for page in artifact_pages:
+              if isinstance(page, dict):
+                  all_artifacts.extend(page.get("artifacts") or [])
+
+          matching_artifacts = [a for a in all_artifacts if a.get("name") == expected_artifact_name]
+          if len(matching_artifacts) != 1:
+              fail(
+                  f"Expected exactly 1 artifact named {expected_artifact_name!r} for run {run_id_int}, "
+                  f"found {len(matching_artifacts)}."
+              )
+
+          artifact = matching_artifacts[0]
+          if artifact.get("expired") is True:
+              fail(f"Artifact {expected_artifact_name!r} is expired.")
+
+          art_run = artifact.get("workflow_run") or {}
+          if (
+              art_run.get("id") != run_id_int
+              or art_run.get("head_sha") != head_sha
+              or art_run.get("repository_id") != repo_id
+              or art_run.get("head_repository_id") != repo_id
+          ):
+              fail(f"Artifact metadata does not match validated workflow_run context: {art_run!r}")
+
+          art_size = artifact.get("size_in_bytes")
+          if not isinstance(art_size, int) or art_size <= 0 or art_size > max_archive_bytes:
+              fail(f"Artifact archive size {art_size!r} bytes is outside allowed bounds (1..{max_archive_bytes}).")
+
+          artifact_id = artifact.get("id")
+          if not isinstance(artifact_id, int) or artifact_id <= 0:
+              fail(f"Invalid artifact id: {artifact_id!r}")
+
+          with open(github_output, "a", encoding="utf-8") as out:
+              out.write(f"run_id={run_id_int}\n")
+              out.write(f"run_attempt={run_attempt_int}\n")
+              out.write(f"run_conclusion={run_conclusion}\n")
+              out.write(f"run_url={run_attempt_url}\n")
+              out.write(f"pr_number={pr_number}\n")
+              out.write(f"head_sha={head_sha}\n")
+              out.write(f"artifact_id={artifact_id}\n")
+              out.write(f"artifact_name={expected_artifact_name}\n")
+
+          print(
+              f"Validated workflow_run {run_id_int} (attempt {run_attempt_int}, conclusion={run_conclusion}) "
+              f"for same-repo PR #{pr_number} at current SHA {head_sha} with artifact "
+              f"{expected_artifact_name} (id={artifact_id}, {art_size} bytes)."
+          )
+          PY
+
+      - name: Download validated attempt artifact by ID
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ steps.validate-context.outputs.run_id }}
+          github-token: ${{ github.token }}
+          artifact-ids: ${{ steps.validate-context.outputs.artifact_id }}
+          path: ${{ runner.temp }}/downloaded-evidence
+          merge-multiple: false
+          digest-mismatch: error
+
+      - name: Validate downloaded evidence pack as untrusted text
+        env:
+          EVIDENCE_DIR: ${{ runner.temp }}/downloaded-evidence
+          VALIDATED_FILE: ${{ runner.temp }}/validated-evidence.md
+          MAX_REPORT_BYTES: "65536"
+          EXPECTED_MARKER: "<!-- devexpert-evidence-pack -->"
+        run: |
+          set -euo pipefail
+
+          python3 -I - <<'PY'
+          import os
+          import stat
+          import sys
+
+          evidence_dir = os.environ["EVIDENCE_DIR"]
+          validated_file = os.environ["VALIDATED_FILE"]
+          max_bytes = int(os.environ["MAX_REPORT_BYTES"])
+          expected_marker = os.environ["EXPECTED_MARKER"]
+
+          def fail(msg: str) -> None:
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+          # In actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333,
+          # downloading a single artifact (artifacts.length === 1) extracts directly
+          # into <path>/evidence-pack.md without an extra artifact-name subdirectory.
+          try:
+              root_st = os.lstat(evidence_dir)
+          except OSError as exc:
+              fail(f"Artifact directory is missing: {exc}")
+          if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+              fail(f"Artifact directory is unsafe or not a real directory: {evidence_dir!r}")
+
+          entries = sorted(os.listdir(evidence_dir))
+          if entries != ["evidence-pack.md"]:
+              fail(f"Unexpected artifact contents: {entries!r} (expected only ['evidence-pack.md']).")
+
+          report_path = os.path.join(evidence_dir, "evidence-pack.md")
+          try:
+              lst = os.lstat(report_path)
+          except OSError as exc:
+              fail(f"Cannot lstat artifact file: {exc}")
+
+          if stat.S_ISLNK(lst.st_mode):
+              fail("Symlink rejected in evidence artifact.")
+          if not stat.S_ISREG(lst.st_mode):
+              fail(f"Non-regular file rejected in evidence artifact (mode={oct(lst.st_mode)}).")
+          if lst.st_size <= 0 or lst.st_size > max_bytes:
+              fail(f"Evidence report size {lst.st_size} bytes is outside allowed bounds (1..{max_bytes}).")
+
+          flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+          try:
+              fd = os.open(report_path, flags)
+          except OSError as exc:
+              fail(f"Refusing to open artifact file safely: {exc}")
+
+          try:
+              fst = os.fstat(fd)
+              if not stat.S_ISREG(fst.st_mode):
+                  fail("Opened artifact descriptor is not a regular file.")
+              if fst.st_size <= 0 or fst.st_size > max_bytes:
+                  fail(f"Opened artifact size {fst.st_size} bytes exceeds allowed bounds (1..{max_bytes}).")
+
+              chunks = []
+              total = 0
+              while total <= max_bytes:
+                  chunk = os.read(fd, 8192)
+                  if not chunk:
+                      break
+                  chunks.append(chunk)
+                  total += len(chunk)
+              raw = b"".join(chunks)
+          finally:
+              os.close(fd)
+
+          if len(raw) == 0 or len(raw) > max_bytes:
+              fail(f"Read artifact size {len(raw)} bytes is outside allowed bounds (1..{max_bytes}).")
+          if b"\x00" in raw:
+              fail("Evidence report contains NUL bytes and is rejected.")
+
+          try:
+              text = raw.decode("utf-8", errors="strict")
+          except UnicodeDecodeError as exc:
+              fail(f"Evidence report is not valid UTF-8: {exc}")
+
+          if text.startswith("\ufeff"):
+              fail("Evidence report must not start with a UTF-8 BOM.")
+
+          first_line = text.split("\n", 1)[0]
+          if first_line != expected_marker:
+              fail(f"First line must match exact marker {expected_marker!r} (got {first_line[:80]!r}).")
+
+          # Persist validated bytes with restrictive permissions for the publish step.
+          out_fd = os.open(validated_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+          with os.fdopen(out_fd, "wb") as out_fh:
+              out_fh.write(raw)
+
+          print(f"Validated evidence-pack.md cleanly ({len(raw)} bytes, exact marker verified).")
+          PY
+
+      - name: Create ephemeral GitHub App installation token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          permission-issues: write
+          permission-pull-requests: write
+          skip-token-revoke: false
+
+      - name: Create or update single App comment on validated PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          PR_NUMBER: ${{ steps.validate-context.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.validate-context.outputs.head_sha }}
+          RUN_ID: ${{ steps.validate-context.outputs.run_id }}
+          RUN_ATTEMPT: ${{ steps.validate-context.outputs.run_attempt }}
+          RUN_CONCLUSION: ${{ steps.validate-context.outputs.run_conclusion }}
+          RUN_URL: ${{ steps.validate-context.outputs.run_url }}
+          VALIDATED_FILE: ${{ runner.temp }}/validated-evidence.md
+          EXPECTED_MARKER: "<!-- devexpert-evidence-pack -->"
+          MAX_COMMENT_BYTES: "65536"
+        run: |
+          set -euo pipefail
+
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import stat
+          import subprocess
+          import sys
+          import tempfile
+
+          repo = os.environ["REPOSITORY"]
+          repo_id = int(os.environ["REPOSITORY_ID"])
+          server_url = os.environ["GITHUB_SERVER_URL"].rstrip("/")
+          app_slug = os.environ["APP_SLUG"]
+          pr_number = int(os.environ["PR_NUMBER"])
+          expected_head_sha = os.environ["HEAD_SHA"]
+          run_id = os.environ["RUN_ID"]
+          run_attempt = os.environ["RUN_ATTEMPT"]
+          run_conclusion = os.environ["RUN_CONCLUSION"]
+          run_url = os.environ["RUN_URL"]
+          validated_file = os.environ["VALIDATED_FILE"]
+          expected_marker = os.environ["EXPECTED_MARKER"]
+          max_comment_bytes = int(os.environ["MAX_COMMENT_BYTES"])
+
+          def fail(msg: str) -> None:
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+          def gh_api_json(endpoint: str, *, method: str = "GET", payload_path: str | None = None, paginate: bool = False):
+              cmd = ["gh", "api", "--method", method]
+              if paginate:
+                  cmd.extend(["--paginate", "--slurp"])
+              cmd.append(endpoint)
+              if payload_path is not None:
+                  cmd.extend(["--input", payload_path])
+              res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+              if res.returncode != 0:
+                  fail(f"GitHub API {method} {endpoint} failed: {res.stderr.strip()}")
+              try:
+                  return json.loads(res.stdout)
+              except json.JSONDecodeError as exc:
+                  fail(f"Invalid JSON from GitHub API ({endpoint}): {exc}")
+
+          def truncate_utf8_bytes(text: str, limit_bytes: int) -> str:
+              if limit_bytes <= 0:
+                  return ""
+              encoded = text.encode("utf-8")
+              if len(encoded) <= limit_bytes:
+                  return text
+              cut = encoded[:limit_bytes]
+              while True:
+                  try:
+                      return cut.decode("utf-8", errors="strict")
+                  except UnicodeDecodeError:
+                      cut = cut[:-1]
+
+          if not app_slug:
+              fail("GitHub App slug output is empty.")
+          if not re.fullmatch(r"[0-9a-f]{40}", expected_head_sha):
+              fail(f"Invalid validated head SHA: {expected_head_sha!r}")
+          if not re.fullmatch(r"[1-9][0-9]*", run_id) or not re.fullmatch(r"[1-9][0-9]*", run_attempt):
+              fail(f"Invalid run_id/run_attempt: {run_id!r}/{run_attempt!r}")
+          if run_conclusion not in {"success", "failure"}:
+              fail(f"Invalid validated workflow conclusion: {run_conclusion!r}")
+
+          expected_run_url = f"{server_url}/{repo}/actions/runs/{run_id}/attempts/{run_attempt}"
+          if run_url != expected_run_url:
+              fail(f"Validated run URL mismatch: {run_url!r} != {expected_run_url!r}")
+
+          # 1. Re-read validated report safely (never deriving PR number or CI status from it).
+          flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+          fd = os.open(validated_file, flags)
+          with os.fdopen(fd, "rb") as fh:
+              fst = os.fstat(fh.fileno())
+              if not stat.S_ISREG(fst.st_mode) or fst.st_size <= 0 or fst.st_size > max_comment_bytes:
+                  fail("Validated evidence file failed safety check before publication.")
+              raw = fh.read(max_comment_bytes + 1)
+
+          if len(raw) == 0 or len(raw) > max_comment_bytes:
+              fail(f"Evidence report size {len(raw)} bytes exceeds limit {max_comment_bytes}.")
+          report_text = raw.decode("utf-8", errors="strict")
+          first_line, sep, remainder = report_text.partition("\n")
+          if first_line != expected_marker:
+              fail("Evidence report lost expected first-line marker.")
+
+          untrusted_body = remainder.lstrip("\n") if sep else ""
+
+          # 2. Compose final comment with publisher-verified header on top and clear untrusted boundary.
+          conclusion_badge = "✅ `success`" if run_conclusion == "success" else "❌ `failure`"
+          publisher_prefix = (
+              f"{expected_marker}\n\n"
+              "> **Metadatos verificados por el publicador (`publish-evidence.yml`)**\n"
+              ">\n"
+              f"> - **SHA validado:** `{expected_head_sha}`\n"
+              f"> - **Conclusión real del workflow (`PR Evidence Pack`):** {conclusion_badge}\n"
+              f"> - **Ejecución de GitHub Actions:** [Run #{run_id} (intento #{run_attempt})]({run_url})\n"
+              ">\n"
+              "> _Los datos anteriores provienen exclusivamente de la API de GitHub. "
+              "El contenido siguiente fue generado por la PR y debe tratarse como potencialmente no confiable._\n\n"
+              "---\n\n"
+              "## Informe generado por la PR (contenido potencialmente no confiable)\n\n"
+          )
+
+          truncation_notice = (
+              "\n\n> **Nota del publicador:** El informe generado por la PR se ha truncado para respetar "
+              f"el límite máximo de {max_comment_bytes} bytes del comentario. "
+              f"Consulta el artefacto completo en [Run #{run_id} (intento #{run_attempt})]({run_url}).\n"
+          )
+
+          prefix_bytes = len(publisher_prefix.encode("utf-8"))
+          if prefix_bytes > max_comment_bytes:
+              fail(f"Publisher header alone ({prefix_bytes} bytes) exceeds comment limit ({max_comment_bytes} bytes).")
+
+          candidate_body = publisher_prefix + untrusted_body
+          if len(candidate_body.encode("utf-8")) <= max_comment_bytes and len(candidate_body) <= max_comment_bytes:
+              final_body = candidate_body
+          else:
+              notice_bytes = len(truncation_notice.encode("utf-8"))
+              available_bytes = max_comment_bytes - prefix_bytes - notice_bytes
+              if available_bytes < 0:
+                  fail(
+                      f"Publisher header + truncation notice ({prefix_bytes + notice_bytes} bytes) "
+                      f"exceeds comment limit ({max_comment_bytes} bytes)."
+                  )
+              trimmed_untrusted = truncate_utf8_bytes(untrusted_body, available_bytes)
+              final_body = publisher_prefix + trimmed_untrusted + truncation_notice
+
+          final_encoded = final_body.encode("utf-8")
+          if len(final_encoded) > max_comment_bytes or len(final_body) > max_comment_bytes:
+              fail(
+                  f"Final comment size ({len(final_encoded)} bytes / {len(final_body)} chars) "
+                  f"exceeds limit ({max_comment_bytes})."
+              )
+          if final_body.split("\n", 1)[0] != expected_marker:
+              fail("Final comment does not start with the exact required HTML marker.")
+
+          # 3. Re-verify PR state, repository ownership, and current head SHA right before posting.
+          pr_data = gh_api_json(f"repos/{repo}/pulls/{pr_number}")
+          pr_base_repo = (pr_data.get("base") or {}).get("repo") or {}
+          pr_head = pr_data.get("head") or {}
+          pr_head_repo = pr_head.get("repo") or {}
+          if (
+              pr_data.get("state") != "open"
+              or pr_base_repo.get("id") != repo_id
+              or pr_head_repo.get("id") != repo_id
+              or pr_head.get("sha") != expected_head_sha
+          ):
+              fail(
+                  f"Pre-publish verification failed for PR #{pr_number}: "
+                  f"state={pr_data.get('state')!r}, head_sha={pr_head.get('sha')!r} (expected {expected_head_sha!r})."
+              )
+
+          # 4. Resolve the GitHub App bot user identity.
+          bot_login = f"{app_slug}[bot]"
+          bot_user = gh_api_json(f"users/{bot_login}")
+          bot_id = bot_user.get("id")
+          if bot_user.get("type") != "Bot" or bot_user.get("login") != bot_login or not isinstance(bot_id, int):
+              fail(f"Could not verify GitHub App bot identity for {bot_login!r}.")
+
+          # 5. Find existing comment authored by this GitHub App with the exact HTML marker on line 1.
+          comment_pages = gh_api_json(f"repos/{repo}/issues/{pr_number}/comments?per_page=100", paginate=True)
+          comments = [item for page in comment_pages for item in page]
+
+          matching = []
+          for comment in comments:
+              user = comment.get("user") or {}
+              if user.get("type") != "Bot" or user.get("id") != bot_id or user.get("login") != bot_login:
+                  continue
+              via_app = comment.get("performed_via_github_app")
+              if via_app is not None and via_app.get("slug") != app_slug:
+                  continue
+              comment_body = comment.get("body") or ""
+              comment_first_line = comment_body.split("\n", 1)[0].rstrip("\r")
+              if comment_first_line == expected_marker:
+                  matching.append(comment)
+
+          if len(matching) > 1:
+              ids = [c.get("id") for c in matching]
+              fail(f"Ambiguous state: found {len(matching)} existing App evidence comments on PR #{pr_number} (ids={ids!r}).")
+
+          with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as tf:
+              json.dump({"body": final_body}, tf, ensure_ascii=False)
+              payload_path = tf.name
+
+          try:
+              if len(matching) == 1:
+                  comment_id = matching[0].get("id")
+                  if not isinstance(comment_id, int) or comment_id <= 0:
+                      fail(f"Invalid existing comment id: {comment_id!r}")
+                  updated = gh_api_json(
+                      f"repos/{repo}/issues/comments/{comment_id}",
+                      method="PATCH",
+                      payload_path=payload_path,
+                  )
+                  print(
+                      f"Updated existing evidence pack comment #{comment_id} on PR #{pr_number} "
+                      f"({len(final_encoded)} bytes): {updated.get('html_url')}"
+                  )
+              else:
+                  created = gh_api_json(
+                      f"repos/{repo}/issues/{pr_number}/comments",
+                      method="POST",
+                      payload_path=payload_path,
+                  )
+                  print(
+                      f"Created evidence pack comment #{created.get('id')} on PR #{pr_number} "
+                      f"({len(final_encoded)} bytes): {created.get('html_url')}"
+                  )
+          finally:
+              try:
+                  os.unlink(payload_path)
+              except OSError:
+                  pass
+          PY
