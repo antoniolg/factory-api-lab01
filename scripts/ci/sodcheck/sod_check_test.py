@@ -81,6 +81,7 @@ def load_workflow_module() -> types.ModuleType:
     source = extract_embedded_python(wf_text)
     mod = types.ModuleType("sod_check_workflow")
     mod.__file__ = str(WORKFLOW_PATH)
+    sys.modules[mod.__name__] = mod
     exec(compile(source, str(WORKFLOW_PATH), "exec"), mod.__dict__)
     return mod
 
