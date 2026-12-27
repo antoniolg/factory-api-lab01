@@ -1,0 +1,1259 @@
+name: SoD Check
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - edited
+  pull_request_review:
+    types:
+      - submitted
+      - dismissed
+
+permissions: {}
+
+concurrency:
+  group: sod-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-sod:
+    name: Verify Segregation of Duties
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      attestations: read
+      contents: read
+      pull-requests: read
+      statuses: write
+
+    steps:
+      - name: Evaluate Segregation of Duties and publish sod-check status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
+          AGENT_APP_SLUG: ${{ vars.AGENT_APP_SLUG }}
+          STATUS_CONTEXT: "sod-check"
+          EXPECTED_SIGNER_WORKFLOW_PATH: ".github/workflows/issue-to-pr.yml"
+          EXPECTED_PREDICATE_TYPE: "https://factory-campus.devexpert.io/attestations/issue-to-pr/v1"
+          EXPECTED_OIDC_ISSUER: "https://token.actions.githubusercontent.com"
+          ATTESTATION_RETRY_ATTEMPTS: "4"
+          ATTESTATION_RETRY_DELAY_SECONDS: "8"
+        run: |
+          set -euo pipefail
+
+          python3 -I - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          import urllib.parse
+          from dataclasses import dataclass, field
+          from typing import Any
+
+          SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+          POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
+          REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+          ELIGIBLE_PERMISSIONS = {"admin", "write"}
+          DECISIVE_REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+          STATUS_MAX_DESC = 140
+
+
+          class SoDBlockError(Exception):
+              """Fail-closed error carrying an exact Spanish reason to report in sod-check."""
+
+
+          @dataclass(frozen=True)
+          class Identity:
+              user_id: int
+              login: str
+              user_type: str
+
+              @property
+              def login_lower(self) -> str:
+                  return self.login.lower()
+
+
+          @dataclass
+          class ProvenanceResult:
+              pr_kind: str  # "human" or "app"
+              pr_author: Identity
+              requesters: list[Identity] = field(default_factory=list)
+              executors: list[Identity] = field(default_factory=list)
+              reranners: list[Identity] = field(default_factory=list)
+              excluded_reasons_by_id: dict[int, list[str]] = field(default_factory=dict)
+              excluded_reasons_by_login: dict[str, list[str]] = field(default_factory=dict)
+              attestation_info: dict[str, Any] | None = None
+              notes: list[str] = field(default_factory=list)
+
+              def add_excluded(self, ident: Identity, role_label: str) -> None:
+                  id_roles = self.excluded_reasons_by_id.setdefault(ident.user_id, [])
+                  if role_label not in id_roles:
+                      id_roles.append(role_label)
+                  login_roles = self.excluded_reasons_by_login.setdefault(ident.login_lower, [])
+                  if role_label not in login_roles:
+                      login_roles.append(role_label)
+
+              def exclusion_roles_for(self, ident: Identity) -> list[str]:
+                  roles: list[str] = []
+                  for r in self.excluded_reasons_by_id.get(ident.user_id, []):
+                      if r not in roles:
+                          roles.append(r)
+                  for r in self.excluded_reasons_by_login.get(ident.login_lower, []):
+                      if r not in roles:
+                          roles.append(r)
+                  return roles
+
+
+          @dataclass
+          class ReviewEvaluation:
+              valid_approvers: list[tuple[Identity, str]] = field(default_factory=list)
+              excluded_approvers: list[tuple[Identity, list[str]]] = field(default_factory=list)
+              ineligible_approvers: list[tuple[Identity, str]] = field(default_factory=list)
+              stale_approvals: int = 0
+              dismissed_or_revoked: int = 0
+              active_changes_requested: list[Identity] = field(default_factory=list)
+
+
+          def short_sha(sha: str) -> str:
+              return sha[:7] if len(sha) >= 7 else sha
+
+
+          def truncate_status_description(text: str, max_len: int = STATUS_MAX_DESC) -> str:
+              cleaned = re.sub(r"[\r\n\t]+", " ", text).strip()
+              cleaned = re.sub(r"  +", " ", cleaned)
+              if len(cleaned) <= max_len:
+                  return cleaned
+              if max_len <= 1:
+                  return cleaned[:max_len]
+              return cleaned[: max_len - 1].rstrip() + "…"
+
+
+          def parse_identity(raw: Any, *, field_name: str, require_human: bool = False) -> Identity:
+              if not isinstance(raw, dict):
+                  raise SoDBlockError(
+                      f"No se puede demostrar la procedencia: falta identidad válida en '{field_name}'."
+                  )
+              uid = raw.get("id")
+              login = raw.get("login")
+              utype = raw.get("type")
+              if (
+                  not isinstance(uid, int)
+                  or isinstance(uid, bool)
+                  or uid <= 0
+                  or not isinstance(login, str)
+                  or not login.strip()
+                  or not isinstance(utype, str)
+                  or not utype.strip()
+              ):
+                  raise SoDBlockError(
+                      f"No se puede demostrar la procedencia: identidad incompleta en '{field_name}'."
+                  )
+              ident = Identity(user_id=uid, login=login.strip(), user_type=utype.strip())
+              if require_human and ident.user_type != "User":
+                  raise SoDBlockError(
+                      f"No se puede demostrar la procedencia humana: '{field_name}' es @{ident.login} (type={ident.user_type})."
+                  )
+              return ident
+
+
+          def build_canonical_subject_bytes(repository_id: int, pr_number: int, head_sha: str) -> bytes:
+              """Build the exact canonical JSON subject signed by issue-to-pr.yml (jq -cS -n + newline)."""
+              payload = json.dumps(
+                  {
+                      "head_sha": head_sha,
+                      "pr_number": pr_number,
+                      "repository_id": repository_id,
+                  },
+                  sort_keys=True,
+                  separators=(",", ":"),
+                  ensure_ascii=False,
+              )
+              return (payload + "\n").encode("utf-8")
+
+
+          def is_strict_positive_int(val: Any) -> bool:
+              return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+          class GitHubCLI:
+              """Thin wrapper around gh CLI (uses GITHUB_TOKEN via GH_TOKEN, no shell=True)."""
+
+              def api_json(
+                  self,
+                  endpoint: str,
+                  *,
+                  method: str = "GET",
+                  payload: dict[str, Any] | None = None,
+                  paginate: bool = False,
+                  allow_404: bool = False,
+              ) -> Any:
+                  cmd = ["gh", "api", "--method", method]
+                  if paginate:
+                      cmd.extend(["--paginate", "--slurp"])
+                  cmd.append(endpoint)
+
+                  payload_path: str | None = None
+                  try:
+                      if payload is not None:
+                          with tempfile.NamedTemporaryFile(
+                              "w", encoding="utf-8", suffix=".json", delete=False
+                          ) as tf:
+                              json.dump(payload, tf, ensure_ascii=False)
+                              payload_path = tf.name
+                          cmd.extend(["--input", payload_path])
+
+                      res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                  finally:
+                      if payload_path is not None:
+                          try:
+                              os.unlink(payload_path)
+                          except OSError:
+                              pass
+
+                  if res.returncode != 0:
+                      stderr_text = (res.stderr or "").strip()
+                      stdout_text = (res.stdout or "").strip()
+                      if allow_404 and (
+                          "HTTP 404" in stderr_text
+                          or '"status":"404"' in stdout_text.replace(" ", "")
+                          or '"status": "404"' in stdout_text
+                      ):
+                          return None
+                      detail = stderr_text or stdout_text or f"exit code {res.returncode}"
+                      raise SoDBlockError(
+                          f"Error al consultar la API de GitHub ({method} {endpoint}): {detail}"
+                      )
+
+                  if not (res.stdout or "").strip():
+                      return None
+                  try:
+                      return json.loads(res.stdout)
+                  except json.JSONDecodeError as exc:
+                      raise SoDBlockError(
+                          f"Respuesta JSON inválida de la API de GitHub ({method} {endpoint}): {exc}"
+                      ) from exc
+
+              def verify_attestation(
+                  self,
+                  *,
+                  subject_path: str,
+                  repo: str,
+                  predicate_type: str,
+                  signer_workflow: str,
+                  source_ref: str,
+                  oidc_issuer: str,
+              ) -> tuple[bool, list[dict[str, Any]], str]:
+                  cmd = [
+                      "gh",
+                      "attestation",
+                      "verify",
+                      subject_path,
+                      "--repo",
+                      repo,
+                      "--predicate-type",
+                      predicate_type,
+                      "--signer-workflow",
+                      signer_workflow,
+                      "--source-ref",
+                      source_ref,
+                      "--cert-oidc-issuer",
+                      oidc_issuer,
+                      "--deny-self-hosted-runners",
+                      "--format",
+                      "json",
+                  ]
+                  res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                  if res.returncode != 0:
+                      err = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+                      return False, [], err
+
+                  try:
+                      parsed = json.loads(res.stdout)
+                  except json.JSONDecodeError as exc:
+                      return False, [], f"salida JSON inválida de gh attestation verify: {exc}"
+
+                  if not isinstance(parsed, list):
+                      return False, [], "gh attestation verify no devolvió una lista JSON."
+                  return True, parsed, ""
+
+
+          def flatten_pages(pages: Any) -> list[dict[str, Any]]:
+              if not isinstance(pages, list):
+                  return []
+              items: list[dict[str, Any]] = []
+              for page in pages:
+                  if isinstance(page, list):
+                      for entry in page:
+                          if isinstance(entry, dict):
+                              items.append(entry)
+                  elif isinstance(page, dict):
+                      items.append(page)
+              return items
+
+
+          def validate_verified_attestations(
+              entries: list[dict[str, Any]],
+              *,
+              server_url: str,
+              repo: str,
+              repo_id: int,
+              default_branch: str,
+              pr_number: int,
+              head_sha: str,
+              expected_subject_sha256: str,
+              expected_workflow_path: str,
+              expected_predicate_type: str,
+              expected_oidc_issuer: str,
+          ) -> dict[str, Any]:
+              if not entries:
+                  raise SoDBlockError(
+                      f"Sin attestation firmada de {expected_workflow_path} para PR #{pr_number} ({short_sha(head_sha)})."
+                  )
+
+              base_url = server_url.rstrip("/")
+              expected_ref = f"refs/heads/{default_branch}"
+              expected_signer_uri = f"{base_url}/{repo}/{expected_workflow_path}@{expected_ref}"
+              expected_repo_uri = f"{base_url}/{repo}"
+              run_uri_re = re.compile(
+                  rf"^{re.escape(base_url)}/{re.escape(repo)}/actions/runs/([1-9][0-9]*)/attempts/([1-9][0-9]*)$"
+              )
+
+              valid_matches: list[dict[str, Any]] = []
+              rejection_reasons: list[str] = []
+
+              for idx, entry in enumerate(entries, start=1):
+                  vr = entry.get("verificationResult") if isinstance(entry, dict) else None
+                  if not isinstance(vr, dict):
+                      rejection_reasons.append(f"entrada #{idx}: falta verificationResult")
+                      continue
+
+                  sig = vr.get("signature") or {}
+                  cert = sig.get("certificate") if isinstance(sig, dict) else None
+                  stmt = vr.get("statement")
+                  if not isinstance(cert, dict) or not isinstance(stmt, dict):
+                      rejection_reasons.append(f"entrada #{idx}: faltan certificate o statement")
+                      continue
+
+                  if cert.get("issuer") != expected_oidc_issuer:
+                      rejection_reasons.append(f"entrada #{idx}: OIDC issuer inválido ({cert.get('issuer')!r})")
+                      continue
+                  if str(cert.get("sourceRepositoryIdentifier") or "") != str(repo_id):
+                      rejection_reasons.append(
+                          f"entrada #{idx}: sourceRepositoryIdentifier={cert.get('sourceRepositoryIdentifier')!r} != {repo_id}"
+                      )
+                      continue
+                  if cert.get("sourceRepositoryURI") != expected_repo_uri:
+                      rejection_reasons.append(
+                          f"entrada #{idx}: sourceRepositoryURI={cert.get('sourceRepositoryURI')!r}"
+                      )
+                      continue
+                  if cert.get("sourceRepositoryRef") != expected_ref:
+                      rejection_reasons.append(
+                          f"entrada #{idx}: sourceRepositoryRef={cert.get('sourceRepositoryRef')!r} != {expected_ref!r}"
+                      )
+                      continue
+                  if cert.get("githubWorkflowRepository") != repo:
+                      rejection_reasons.append(
+                          f"entrada #{idx}: githubWorkflowRepository={cert.get('githubWorkflowRepository')!r}"
+                      )
+                      continue
+                  if cert.get("githubWorkflowRef") != expected_ref:
+                      rejection_reasons.append(
+                          f"entrada #{idx}: githubWorkflowRef={cert.get('githubWorkflowRef')!r}"
+                      )
+                      continue
+                  if cert.get("githubWorkflowTrigger") != "workflow_dispatch" or cert.get("buildTrigger") != "workflow_dispatch":
+                      rejection_reasons.append(
+                          f"entrada #{idx}: trigger no autorizado ({cert.get('githubWorkflowTrigger')!r}/{cert.get('buildTrigger')!r})"
+                      )
+                      continue
+                  if cert.get("buildSignerURI") != expected_signer_uri or cert.get("subjectAlternativeName") != expected_signer_uri:
+                      rejection_reasons.append(
+                          f"entrada #{idx}: firmante inesperado ({cert.get('buildSignerURI')!r})"
+                      )
+                      continue
+                  if cert.get("runnerEnvironment") != "github-hosted":
+                      rejection_reasons.append(
+                          f"entrada #{idx}: runner no github-hosted ({cert.get('runnerEnvironment')!r})"
+                      )
+                      continue
+
+                  run_uri = cert.get("runInvocationURI")
+                  m_uri = run_uri_re.match(run_uri) if isinstance(run_uri, str) else None
+                  if not m_uri:
+                      rejection_reasons.append(f"entrada #{idx}: runInvocationURI inválido ({run_uri!r})")
+                      continue
+                  cert_run_id = int(m_uri.group(1))
+                  cert_run_attempt = int(m_uri.group(2))
+
+                  if stmt.get("predicateType") != expected_predicate_type:
+                      rejection_reasons.append(
+                          f"entrada #{idx}: predicateType={stmt.get('predicateType')!r}"
+                      )
+                      continue
+
+                  subjects = stmt.get("subject")
+                  subject_matched = False
+                  if isinstance(subjects, list):
+                      for subj in subjects:
+                          if isinstance(subj, dict):
+                              digest = subj.get("digest")
+                              if isinstance(digest, dict) and digest.get("sha256") == expected_subject_sha256:
+                                  subject_matched = True
+                                  break
+                  if not subject_matched:
+                      rejection_reasons.append(f"entrada #{idx}: digest del subject no coincide")
+                      continue
+
+                  pred = stmt.get("predicate")
+                  if not isinstance(pred, dict):
+                      rejection_reasons.append(f"entrada #{idx}: predicate ausente")
+                      continue
+
+                  if pred.get("repository_id") != repo_id:
+                      rejection_reasons.append(f"entrada #{idx}: predicate.repository_id no coincide")
+                      continue
+                  if pred.get("pr_number") != pr_number:
+                      rejection_reasons.append(f"entrada #{idx}: predicate.pr_number no coincide")
+                      continue
+                  if pred.get("head_sha") != head_sha:
+                      rejection_reasons.append(f"entrada #{idx}: predicate.head_sha no coincide")
+                      continue
+                  if not is_strict_positive_int(pred.get("issue_number")):
+                      rejection_reasons.append(f"entrada #{idx}: predicate.issue_number inválido")
+                      continue
+                  if pred.get("run_id") != cert_run_id or pred.get("run_attempt") != cert_run_attempt:
+                      rejection_reasons.append(
+                          f"entrada #{idx}: predicate run ({pred.get('run_id')}/{pred.get('run_attempt')}) "
+                          f"no coincide con el certificado OIDC ({cert_run_id}/{cert_run_attempt})"
+                      )
+                      continue
+
+                  valid_matches.append(
+                      {
+                          "run_id": cert_run_id,
+                          "run_attempt": cert_run_attempt,
+                          "issue_number": pred["issue_number"],
+                          "run_invocation_uri": run_uri,
+                          "signer_uri": expected_signer_uri,
+                          "subject_sha256": expected_subject_sha256,
+                      }
+                  )
+
+              if not valid_matches:
+                  detail = "; ".join(rejection_reasons[:3]) if rejection_reasons else "sin coincidencias válidas"
+                  raise SoDBlockError(
+                      f"Attestation firmada rechazada por política de procedencia: {detail}."
+                  )
+
+              distinct_keys = {
+                  (m["run_id"], m["run_attempt"], m["issue_number"]) for m in valid_matches
+              }
+              if len(distinct_keys) != 1:
+                  raise SoDBlockError(
+                      f"Procedencia ambigua: múltiples attestations contradictorias para PR #{pr_number} ({short_sha(head_sha)})."
+                  )
+
+              return valid_matches[0]
+
+
+          def verify_app_provenance(
+              gh: GitHubCLI,
+              *,
+              server_url: str,
+              repo: str,
+              repo_id: int,
+              default_branch: str,
+              pr_data: dict[str, Any],
+              commits: list[dict[str, Any]],
+              pr_author: Identity,
+              event_name: str,
+              event_action: str,
+              agent_app_slug: str,
+              expected_workflow_path: str,
+              expected_predicate_type: str,
+              expected_oidc_issuer: str,
+              retry_attempts: int,
+              retry_delay_seconds: float,
+          ) -> ProvenanceResult:
+              pr_number = pr_data["number"]
+              head_sha = (pr_data.get("head") or {}).get("sha") or ""
+              head_ref = (pr_data.get("head") or {}).get("ref") or ""
+
+              if agent_app_slug:
+                  normalized_slug = agent_app_slug.strip()
+                  if normalized_slug.lower().endswith("[bot]"):
+                      normalized_slug = normalized_slug[:-5]
+                  expected_bot_login = f"{normalized_slug}[bot]"
+                  if pr_author.login_lower != expected_bot_login.lower():
+                      raise SoDBlockError(
+                          f"PR abierta por bot no autorizado (@{pr_author.login}); solo se admite @{expected_bot_login}."
+                      )
+              elif not pr_author.login_lower.endswith("[bot]"):
+                  raise SoDBlockError(
+                      f"PR abierta por identidad Bot no reconocida (@{pr_author.login})."
+                  )
+
+              base_repo = ((pr_data.get("base") or {}).get("repo")) or {}
+              head_repo = ((pr_data.get("head") or {}).get("repo")) or {}
+              if base_repo.get("id") != repo_id or head_repo.get("id") != repo_id:
+                  raise SoDBlockError(
+                      "PR de GitHub App desde repositorio externo o fork: no se puede demostrar la procedencia."
+                  )
+
+              head_commits = [c for c in commits if c.get("sha") == head_sha]
+              if not head_commits:
+                  raise SoDBlockError(
+                      f"El último commit ({short_sha(head_sha)}) no aparece en los commits de la PR #{pr_number}."
+                  )
+              head_commit = head_commits[-1]
+              head_commit_author = parse_identity(head_commit.get("author"), field_name="head_commit.author")
+              head_commit_committer = parse_identity(head_commit.get("committer"), field_name="head_commit.committer")
+              if head_commit_author.user_id != pr_author.user_id or head_commit_committer.user_id != pr_author.user_id:
+                  raise SoDBlockError(
+                      f"El último commit ({short_sha(head_sha)}) no fue creado por la GitHub App @{pr_author.login} "
+                      f"(author=@{head_commit_author.login}, committer=@{head_commit_committer.login})."
+                  )
+
+              subject_bytes = build_canonical_subject_bytes(repo_id, pr_number, head_sha)
+              subject_sha256 = hashlib.sha256(subject_bytes).hexdigest()
+
+              max_attempts = retry_attempts if (event_name == "pull_request" and event_action == "opened") else 1
+              max_attempts = max(1, max_attempts)
+
+              verified_entries: list[dict[str, Any]] = []
+              last_verify_err = ""
+              expected_ref = f"refs/heads/{default_branch}"
+              signer_workflow = f"{repo}/{expected_workflow_path}"
+
+              with tempfile.NamedTemporaryFile("wb", suffix=".json", delete=False) as tf:
+                  tf.write(subject_bytes)
+                  subject_path = tf.name
+
+              try:
+                  for attempt_idx in range(1, max_attempts + 1):
+                      ok, entries, err = gh.verify_attestation(
+                          subject_path=subject_path,
+                          repo=repo,
+                          predicate_type=expected_predicate_type,
+                          signer_workflow=signer_workflow,
+                          source_ref=expected_ref,
+                          oidc_issuer=expected_oidc_issuer,
+                      )
+                      if ok:
+                          verified_entries = entries
+                          last_verify_err = ""
+                          break
+                      last_verify_err = err
+                      if attempt_idx < max_attempts and retry_delay_seconds > 0:
+                          time.sleep(retry_delay_seconds)
+              finally:
+                  try:
+                      os.unlink(subject_path)
+                  except OSError:
+                      pass
+
+              if last_verify_err:
+                  raise SoDBlockError(
+                      f"No se pudo verificar la attestation firmada por {expected_workflow_path} "
+                      f"para PR #{pr_number} ({short_sha(head_sha)}): {last_verify_err}"
+                  )
+
+              att = validate_verified_attestations(
+                  verified_entries,
+                  server_url=server_url,
+                  repo=repo,
+                  repo_id=repo_id,
+                  default_branch=default_branch,
+                  pr_number=pr_number,
+                  head_sha=head_sha,
+                  expected_subject_sha256=subject_sha256,
+                  expected_workflow_path=expected_workflow_path,
+                  expected_predicate_type=expected_predicate_type,
+                  expected_oidc_issuer=expected_oidc_issuer,
+              )
+
+              run_id = att["run_id"]
+              run_attempt = att["run_attempt"]
+              issue_number = att["issue_number"]
+
+              expected_branch = f"agent/issue-{issue_number}-{run_id}-{run_attempt}"
+              if head_ref != expected_branch:
+                  raise SoDBlockError(
+                      f"La rama head '{head_ref}' no coincide con la rama atestada '{expected_branch}'."
+                  )
+
+              run_data = gh.api_json(f"repos/{repo}/actions/runs/{run_id}")
+              if not isinstance(run_data, dict):
+                  raise SoDBlockError(
+                      f"No se encontró la ejecución #{run_id} de {expected_workflow_path} en la API de GitHub."
+                  )
+              if run_data.get("id") != run_id:
+                  raise SoDBlockError(
+                      f"ID de ejecución inconsistente en la API de GitHub: esperado {run_id}, recibido {run_data.get('id')!r}."
+                  )
+              if run_data.get("path") != expected_workflow_path:
+                  raise SoDBlockError(
+                      f"La ejecución #{run_id} no corresponde a {expected_workflow_path} (path={run_data.get('path')!r})."
+                  )
+              if run_data.get("event") != "workflow_dispatch":
+                  raise SoDBlockError(
+                      f"La ejecución #{run_id} no se lanzó mediante workflow_dispatch (event={run_data.get('event')!r})."
+                  )
+              if run_data.get("head_branch") != default_branch:
+                  raise SoDBlockError(
+                      f"La ejecución #{run_id} no se ejecutó sobre '{default_branch}' (head_branch={run_data.get('head_branch')!r})."
+                  )
+              run_repo = run_data.get("repository") or {}
+              if run_repo.get("id") != repo_id:
+                  raise SoDBlockError(
+                      f"La ejecución #{run_id} no pertenece al repositorio actual (repo_id={run_repo.get('id')!r})."
+                  )
+
+              workflow_id = run_data.get("workflow_id")
+              if not is_strict_positive_int(workflow_id):
+                  raise SoDBlockError(f"workflow_id inválido en la ejecución #{run_id}: {workflow_id!r}.")
+              wf_data = gh.api_json(f"repos/{repo}/actions/workflows/{workflow_id}")
+              if not isinstance(wf_data, dict) or wf_data.get("path") != expected_workflow_path:
+                  raise SoDBlockError(
+                      f"La definición del workflow #{workflow_id} no coincide con {expected_workflow_path}."
+                  )
+
+              prov = ProvenanceResult(
+                  pr_kind="app",
+                  pr_author=pr_author,
+                  attestation_info=att,
+              )
+              prov.executors.append(pr_author)
+              prov.add_excluded(pr_author, "ejecutor (GitHub App)")
+
+              # Record every linked commit author/committer on the PR as an executor.
+              seen_exec_ids = {pr_author.user_id}
+              for commit in commits:
+                  for role_key in ("author", "committer"):
+                      raw_actor = commit.get(role_key)
+                      if isinstance(raw_actor, dict) and is_strict_positive_int(raw_actor.get("id")):
+                          c_ident = parse_identity(raw_actor, field_name=f"commit.{role_key}")
+                          if c_ident.user_id not in seen_exec_ids:
+                              seen_exec_ids.add(c_ident.user_id)
+                              prov.executors.append(c_ident)
+                          prov.add_excluded(c_ident, "ejecutor")
+
+              # Inspect EVERY attempt 1..run_attempt to capture original actor and all re-runners.
+              seen_req_ids: set[int] = set()
+              seen_rerun_ids: set[int] = set()
+
+              for attempt_num in range(1, run_attempt + 1):
+                  attempt_data = gh.api_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt_num}")
+                  if not isinstance(attempt_data, dict):
+                      raise SoDBlockError(
+                          f"No se pudo consultar el intento #{attempt_num} de la ejecución #{run_id} en la API de GitHub."
+                      )
+                  if attempt_data.get("id") != run_id or attempt_data.get("run_attempt") != attempt_num:
+                      raise SoDBlockError(
+                          f"Metadatos inconsistentes en run #{run_id} intento #{attempt_num}."
+                      )
+                  if attempt_data.get("path") != expected_workflow_path:
+                      raise SoDBlockError(
+                          f"El intento #{attempt_num} de la ejecución #{run_id} no corresponde a {expected_workflow_path}."
+                      )
+                  if attempt_data.get("event") != "workflow_dispatch":
+                      raise SoDBlockError(
+                          f"El intento #{attempt_num} de la ejecución #{run_id} no fue workflow_dispatch."
+                      )
+                  if attempt_data.get("head_branch") != default_branch:
+                      raise SoDBlockError(
+                          f"El intento #{attempt_num} de la ejecución #{run_id} no corrió en '{default_branch}'."
+                      )
+                  att_repo = attempt_data.get("repository") or {}
+                  if att_repo.get("id") != repo_id:
+                      raise SoDBlockError(
+                          f"El intento #{attempt_num} de la ejecución #{run_id} no pertenece al repositorio actual."
+                      )
+
+                  if attempt_num == run_attempt:
+                      status = attempt_data.get("status")
+                      conclusion = attempt_data.get("conclusion")
+                      if status not in {"in_progress", "completed"}:
+                          raise SoDBlockError(
+                              f"Estado inesperado del intento atestado #{attempt_num} en run #{run_id}: status={status!r}."
+                          )
+                      if status == "completed" and conclusion not in {"success"}:
+                          raise SoDBlockError(
+                              f"El intento atestado #{attempt_num} de run #{run_id} no concluyó con éxito (conclusion={conclusion!r})."
+                          )
+
+                  att_actor = parse_identity(
+                      attempt_data.get("actor"),
+                      field_name=f"run#{run_id}.attempt#{attempt_num}.actor",
+                      require_human=True,
+                  )
+                  att_trigger = parse_identity(
+                      attempt_data.get("triggering_actor"),
+                      field_name=f"run#{run_id}.attempt#{attempt_num}.triggering_actor",
+                      require_human=True,
+                  )
+
+                  if attempt_num == 1:
+                      if att_actor.user_id not in seen_req_ids:
+                          seen_req_ids.add(att_actor.user_id)
+                          prov.requesters.append(att_actor)
+                      prov.add_excluded(att_actor, "solicitante (actor original)")
+                      if att_trigger.user_id != att_actor.user_id:
+                          if att_trigger.user_id not in seen_req_ids:
+                              seen_req_ids.add(att_trigger.user_id)
+                              prov.requesters.append(att_trigger)
+                          prov.add_excluded(att_trigger, "solicitante (trigger intento #1)")
+                  else:
+                      if att_actor.user_id not in seen_req_ids:
+                          seen_req_ids.add(att_actor.user_id)
+                          prov.requesters.append(att_actor)
+                      prov.add_excluded(att_actor, "solicitante (actor original)")
+
+                      if att_trigger.user_id not in seen_rerun_ids:
+                          seen_rerun_ids.add(att_trigger.user_id)
+                          prov.reranners.append(att_trigger)
+                      prov.add_excluded(att_trigger, f"relanzador (intento #{attempt_num})")
+
+              # Cross-check run-level actor as well (fail closed if non-human).
+              run_actor = parse_identity(
+                  run_data.get("actor"),
+                  field_name=f"run#{run_id}.actor",
+                  require_human=True,
+              )
+              if run_actor.user_id not in seen_req_ids:
+                  seen_req_ids.add(run_actor.user_id)
+                  prov.requesters.append(run_actor)
+              prov.add_excluded(run_actor, "solicitante (actor original)")
+
+              prov.notes.append(
+                  f"Attestation verificada de {expected_workflow_path}@{expected_ref} "
+                  f"(run #{run_id}, intentos 1..{run_attempt}, issue #{issue_number})."
+              )
+              return prov
+
+
+          def verify_human_provenance(
+              pr_data: dict[str, Any],
+              commits: list[dict[str, Any]],
+              pr_author: Identity,
+          ) -> ProvenanceResult:
+              head_sha = (pr_data.get("head") or {}).get("sha") or ""
+              if not any(c.get("sha") == head_sha for c in commits):
+                  raise SoDBlockError(
+                      f"El último commit ({short_sha(head_sha)}) no aparece en la lista de commits de la PR #{pr_data['number']}."
+                  )
+
+              prov = ProvenanceResult(
+                  pr_kind="human",
+                  pr_author=pr_author,
+                  requesters=[pr_author],
+                  executors=[pr_author],
+              )
+              prov.add_excluded(pr_author, "solicitante")
+              prov.add_excluded(pr_author, "ejecutor")
+
+              seen_exec_ids = {pr_author.user_id}
+              for commit in commits:
+                  for role_key in ("author", "committer"):
+                      raw_actor = commit.get(role_key)
+                      if isinstance(raw_actor, dict) and is_strict_positive_int(raw_actor.get("id")):
+                          c_ident = parse_identity(raw_actor, field_name=f"commit.{role_key}")
+                          if c_ident.user_id not in seen_exec_ids:
+                              seen_exec_ids.add(c_ident.user_id)
+                              prov.executors.append(c_ident)
+                          prov.add_excluded(c_ident, "ejecutor")
+
+              prov.notes.append(
+                  f"PR humana: solicitante identificado por el autor de la PR (@{pr_author.login}); "
+                  f"líneas editables del cuerpo ignoradas."
+              )
+              return prov
+
+
+          def evaluate_reviews(
+              gh: GitHubCLI,
+              *,
+              repo: str,
+              head_sha: str,
+              reviews: list[dict[str, Any]],
+              provenance: ProvenanceResult,
+          ) -> ReviewEvaluation:
+              # Sort chronologically by (submitted_at, id) so latest decisive review wins per reviewer.
+              sortable: list[tuple[str, int, dict[str, Any]]] = []
+              for rev in reviews:
+                  if not isinstance(rev, dict):
+                      continue
+                  state = (rev.get("state") or "").upper()
+                  if state == "PENDING" or state not in DECISIVE_REVIEW_STATES:
+                      continue
+                  submitted_at = rev.get("submitted_at") or ""
+                  rev_id = rev.get("id") if isinstance(rev.get("id"), int) else 0
+                  sortable.append((str(submitted_at), rev_id, rev))
+              sortable.sort(key=lambda item: (item[0], item[1]))
+
+              latest_by_reviewer: dict[int, tuple[Identity, dict[str, Any]]] = {}
+              dismissed_or_revoked_users: set[int] = set()
+
+              for _, _, rev in sortable:
+                  raw_user = rev.get("user")
+                  if not isinstance(raw_user, dict) or not is_strict_positive_int(raw_user.get("id")):
+                      continue
+                  reviewer = parse_identity(raw_user, field_name="review.user")
+                  prev = latest_by_reviewer.get(reviewer.user_id)
+                  state = (rev.get("state") or "").upper()
+                  if state in {"DISMISSED", "CHANGES_REQUESTED"}:
+                      if (
+                          prev is not None
+                          and (prev[1].get("state") or "").upper() == "APPROVED"
+                          and prev[1].get("commit_id") == head_sha
+                      ) or (state == "DISMISSED" and rev.get("commit_id") == head_sha):
+                          dismissed_or_revoked_users.add(reviewer.user_id)
+                  latest_by_reviewer[reviewer.user_id] = (reviewer, rev)
+
+              ev = ReviewEvaluation()
+              perm_cache: dict[str, tuple[bool, str]] = {}
+
+              for reviewer, rev in latest_by_reviewer.values():
+                  state = (rev.get("state") or "").upper()
+                  commit_id = rev.get("commit_id") or ""
+
+                  if state == "CHANGES_REQUESTED":
+                      ev.active_changes_requested.append(reviewer)
+                      if reviewer.user_id in dismissed_or_revoked_users:
+                          ev.dismissed_or_revoked += 1
+                      continue
+
+                  if state == "DISMISSED":
+                      if reviewer.user_id in dismissed_or_revoked_users:
+                          ev.dismissed_or_revoked += 1
+                      continue
+
+                  if state != "APPROVED":
+                      continue
+
+                  if commit_id != head_sha:
+                      ev.stale_approvals += 1
+                      continue
+
+                  if reviewer.user_type != "User":
+                      ev.ineligible_approvers.append((reviewer, f"no es persona (type={reviewer.user_type})"))
+                      continue
+
+                  exclusion_roles = provenance.exclusion_roles_for(reviewer)
+                  if exclusion_roles:
+                      ev.excluded_approvers.append((reviewer, exclusion_roles))
+                      continue
+
+                  if reviewer.login_lower not in perm_cache:
+                      encoded_login = urllib.parse.quote(reviewer.login, safe="")
+                      try:
+                          perm_data = gh.api_json(
+                              f"repos/{repo}/collaborators/{encoded_login}/permission",
+                              allow_404=True,
+                          )
+                      except SoDBlockError as exc:
+                          perm_cache[reviewer.login_lower] = (False, f"error consultando permiso ({exc})")
+                      else:
+                          if perm_data is None:
+                              perm_cache[reviewer.login_lower] = (False, "sin acceso de colaborador")
+                          else:
+                              perm = str(perm_data.get("permission") or "none").lower()
+                              role_name = str(perm_data.get("role_name") or perm)
+                              if perm in ELIGIBLE_PERMISSIONS:
+                                  perm_cache[reviewer.login_lower] = (True, role_name)
+                              else:
+                                  perm_cache[reviewer.login_lower] = (False, f"permiso {role_name}")
+
+                  eligible, perm_detail = perm_cache[reviewer.login_lower]
+                  if eligible:
+                      ev.valid_approvers.append((reviewer, perm_detail))
+                  else:
+                      ev.ineligible_approvers.append((reviewer, perm_detail))
+
+              return ev
+
+
+          def evaluate_sod(
+              gh: GitHubCLI,
+              *,
+              server_url: str,
+              repo: str,
+              repo_id: int,
+              pr_number: int,
+              event_head_sha: str,
+              event_name: str,
+              event_action: str,
+              agent_app_slug: str,
+              expected_workflow_path: str,
+              expected_predicate_type: str,
+              expected_oidc_issuer: str,
+              retry_attempts: int = 4,
+              retry_delay_seconds: float = 8.0,
+          ) -> tuple[bool, str, ProvenanceResult | None, ReviewEvaluation | None]:
+              repo_data = gh.api_json(f"repos/{repo}")
+              if not isinstance(repo_data, dict):
+                  raise SoDBlockError("No se pudieron consultar los metadatos del repositorio en la API de GitHub.")
+              if repo_data.get("id") != repo_id:
+                  raise SoDBlockError(
+                      f"ID del repositorio inconsistente: esperado {repo_id}, recibido {repo_data.get('id')!r}."
+                  )
+              default_branch = repo_data.get("default_branch")
+              if not isinstance(default_branch, str) or not default_branch.strip():
+                  raise SoDBlockError("No se pudo determinar la rama por defecto del repositorio.")
+
+              pr_data = gh.api_json(f"repos/{repo}/pulls/{pr_number}")
+              if not isinstance(pr_data, dict) or pr_data.get("number") != pr_number:
+                  raise SoDBlockError(f"No se pudo consultar la PR #{pr_number} en la API de GitHub.")
+
+              current_head_sha = (pr_data.get("head") or {}).get("sha") or ""
+              if not SHA40_RE.match(current_head_sha):
+                  raise SoDBlockError(f"SHA head inválido en la PR #{pr_number}: {current_head_sha!r}.")
+              if current_head_sha != event_head_sha:
+                  raise SoDBlockError(
+                      f"El SHA del evento ({short_sha(event_head_sha)}) ya fue sustituido por el último commit actual "
+                      f"({short_sha(current_head_sha)})."
+                  )
+
+              pr_author = parse_identity(pr_data.get("user"), field_name="pull_request.user")
+
+              commit_pages = gh.api_json(f"repos/{repo}/pulls/{pr_number}/commits?per_page=100", paginate=True)
+              commits = flatten_pages(commit_pages)
+              expected_commit_count = pr_data.get("commits")
+              if isinstance(expected_commit_count, int) and expected_commit_count > len(commits):
+                  raise SoDBlockError(
+                      f"La PR tiene {expected_commit_count} commits y supera el límite inspeccionable ({len(commits)}); "
+                      "no se pueden verificar todos los ejecutores."
+                  )
+              if not commits:
+                  raise SoDBlockError(f"La PR #{pr_number} no contiene commits verificables.")
+
+              if pr_author.user_type == "User":
+                  provenance = verify_human_provenance(pr_data, commits, pr_author)
+              elif pr_author.user_type == "Bot":
+                  provenance = verify_app_provenance(
+                      gh,
+                      server_url=server_url,
+                      repo=repo,
+                      repo_id=repo_id,
+                      default_branch=default_branch,
+                      pr_data=pr_data,
+                      commits=commits,
+                      pr_author=pr_author,
+                      event_name=event_name,
+                      event_action=event_action,
+                      agent_app_slug=agent_app_slug,
+                      expected_workflow_path=expected_workflow_path,
+                      expected_predicate_type=expected_predicate_type,
+                      expected_oidc_issuer=expected_oidc_issuer,
+                      retry_attempts=retry_attempts,
+                      retry_delay_seconds=retry_delay_seconds,
+                  )
+              else:
+                  raise SoDBlockError(
+                      f"No se puede demostrar la procedencia: tipo de autor no soportado (@{pr_author.login}, type={pr_author.user_type})."
+                  )
+
+              review_pages = gh.api_json(f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100", paginate=True)
+              reviews = flatten_pages(review_pages)
+              review_eval = evaluate_reviews(
+                  gh,
+                  repo=repo,
+                  head_sha=event_head_sha,
+                  reviews=reviews,
+                  provenance=provenance,
+              )
+
+              if review_eval.valid_approvers:
+                  approver, role_name = review_eval.valid_approvers[0]
+                  if provenance.pr_kind == "app" and provenance.attestation_info:
+                      run_id = provenance.attestation_info["run_id"]
+                      run_attempt = provenance.attestation_info["run_attempt"]
+                      msg = (
+                          f"SoD OK (App verificada): aprobado en {short_sha(event_head_sha)} por @{approver.login} "
+                          f"({role_name}, run #{run_id}/#{run_attempt})."
+                      )
+                  else:
+                      msg = (
+                          f"SoD OK (PR humana): aprobado en {short_sha(event_head_sha)} por @{approver.login} "
+                          f"({role_name}, independiente de @{provenance.pr_author.login})."
+                      )
+                  return True, msg, provenance, review_eval
+
+              reasons: list[str] = []
+              if review_eval.excluded_approvers:
+                  excluded_desc = ", ".join(
+                      f"@{ident.login} ({'/'.join(roles)})"
+                      for ident, roles in review_eval.excluded_approvers
+                  )
+                  reasons.append(f"aprobación no independiente: {excluded_desc}")
+              if review_eval.ineligible_approvers:
+                  ineligible_desc = ", ".join(
+                      f"@{ident.login} ({detail})"
+                      for ident, detail in review_eval.ineligible_approvers
+                  )
+                  reasons.append(f"revisor no habilitado: {ineligible_desc}")
+              if not reasons:
+                  if review_eval.dismissed_or_revoked > 0:
+                      reasons.append("las aprobaciones previas sobre este commit fueron descartadas o revocadas")
+                  elif review_eval.stale_approvals > 0:
+                      reasons.append("solo existen aprobaciones en commits anteriores")
+                  else:
+                      reasons.append("falta al menos una aprobación vigente de una persona habilitada e independiente")
+
+              reason_text = f"Bloqueado ({short_sha(event_head_sha)}): " + "; ".join(reasons) + "."
+              return False, reason_text, provenance, review_eval
+
+
+          def publish_commit_status(
+              gh: GitHubCLI,
+              *,
+              repo: str,
+              head_sha: str,
+              context: str,
+              passed: bool,
+              description: str,
+              target_url: str,
+          ) -> None:
+              payload = {
+                  "state": "success" if passed else "failure",
+                  "context": context,
+                  "description": truncate_status_description(description),
+                  "target_url": target_url,
+              }
+              gh.api_json(f"repos/{repo}/statuses/{head_sha}", method="POST", payload=payload)
+
+
+          def format_identities(idents: list[Identity]) -> str:
+              if not idents:
+                  return "_ninguno_"
+              return ", ".join(f"`@{i.login}` (`id:{i.user_id}`, `{i.user_type}`)" for i in idents)
+
+
+          def write_step_summary(
+              summary_path: str | None,
+              *,
+              passed: bool,
+              reason: str,
+              repo: str,
+              pr_number: str,
+              head_sha: str,
+              event_name: str,
+              event_action: str,
+              status_context: str,
+              provenance: ProvenanceResult | None,
+              review_eval: ReviewEvaluation | None,
+          ) -> None:
+              if not summary_path:
+                  return
+
+              verdict = "PASS (`success`)" if passed else "BLOCKED (`failure`)"
+              lines = [
+                  f"## Segregation of Duties (`{status_context}`) — {verdict}",
+                  "",
+                  f"- **Motivo:** {reason}",
+                  f"- **Repositorio:** `{repo}`",
+                  f"- **PR:** `#{pr_number}`",
+                  f"- **SHA evaluado:** `{head_sha}`",
+                  f"- **Evento:** `{event_name}` (`{event_action}`)",
+                  "",
+              ]
+
+              if provenance is not None:
+                  lines.extend(
+                      [
+                          "### Procedencia verificada",
+                          "",
+                          f"- **Tipo de PR:** `{provenance.pr_kind}`",
+                          f"- **Autor de la PR:** `@{provenance.pr_author.login}` (`id:{provenance.pr_author.user_id}`, `{provenance.pr_author.user_type}`)",
+                          f"- **Solicitante(s):** {format_identities(provenance.requesters)}",
+                          f"- **Ejecutor(es):** {format_identities(provenance.executors)}",
+                          f"- **Relanzador(es):** {format_identities(provenance.reranners)}",
+                      ]
+                  )
+                  if provenance.attestation_info:
+                      att = provenance.attestation_info
+                      lines.extend(
+                          [
+                              f"- **Attestation firmante:** `{att['signer_uri']}`",
+                              f"- **Ejecución verificada:** `{att['run_invocation_uri']}` (issue `#{att['issue_number']}`)",
+                              f"- **Digest subject SHA-256:** `{att['subject_sha256']}`",
+                          ]
+                      )
+                  for note in provenance.notes:
+                      lines.append(f"- **Nota:** {note}")
+                  lines.append("")
+
+              if review_eval is not None:
+                  lines.extend(["### Evaluación de revisiones", ""])
+                  if review_eval.valid_approvers:
+                      valid_str = ", ".join(
+                          f"`@{ident.login}` (`{role}`)" for ident, role in review_eval.valid_approvers
+                      )
+                      lines.append(f"- **Aprobaciones válidas e independientes:** {valid_str}")
+                  else:
+                      lines.append("- **Aprobaciones válidas e independientes:** _ninguna_")
+                  if review_eval.excluded_approvers:
+                      ex_str = ", ".join(
+                          f"`@{ident.login}` ({', '.join(roles)})"
+                          for ident, roles in review_eval.excluded_approvers
+                      )
+                      lines.append(f"- **Aprobaciones excluidas por SoD:** {ex_str}")
+                  if review_eval.ineligible_approvers:
+                      in_str = ", ".join(
+                          f"`@{ident.login}` ({detail})"
+                          for ident, detail in review_eval.ineligible_approvers
+                      )
+                      lines.append(f"- **Aprobaciones de revisores no habilitados:** {in_str}")
+                  if review_eval.stale_approvals:
+                      lines.append(f"- **Aprobaciones obsoletas (commits anteriores):** `{review_eval.stale_approvals}`")
+                  if review_eval.dismissed_or_revoked:
+                      lines.append(
+                          f"- **Aprobaciones descartadas/revocadas sobre este commit:** `{review_eval.dismissed_or_revoked}`"
+                      )
+                  if review_eval.active_changes_requested:
+                      cr_str = ", ".join(f"`@{i.login}`" for i in review_eval.active_changes_requested)
+                      lines.append(f"- **Cambios solicitados activos (`CHANGES_REQUESTED`):** {cr_str}")
+                  lines.append("")
+
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+
+
+          def main() -> int:
+              repo = os.environ.get("REPOSITORY", "").strip()
+              repo_id_str = os.environ.get("REPOSITORY_ID", "").strip()
+              pr_number_str = os.environ.get("PR_NUMBER", "").strip()
+              event_head_sha = os.environ.get("EVENT_HEAD_SHA", "").strip()
+              event_name = os.environ.get("EVENT_NAME", "").strip()
+              event_action = os.environ.get("EVENT_ACTION", "").strip()
+              server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com").strip().rstrip("/")
+              wf_run_id = os.environ.get("WORKFLOW_RUN_ID", "").strip()
+              wf_run_attempt = os.environ.get("WORKFLOW_RUN_ATTEMPT", "1").strip()
+              agent_app_slug = os.environ.get("AGENT_APP_SLUG", "").strip()
+              status_context = os.environ.get("STATUS_CONTEXT", "sod-check").strip() or "sod-check"
+              expected_wf_path = os.environ.get(
+                  "EXPECTED_SIGNER_WORKFLOW_PATH", ".github/workflows/issue-to-pr.yml"
+              ).strip()
+              expected_pred_type = os.environ.get(
+                  "EXPECTED_PREDICATE_TYPE",
+                  "https://factory-campus.devexpert.io/attestations/issue-to-pr/v1",
+              ).strip()
+              expected_issuer = os.environ.get(
+                  "EXPECTED_OIDC_ISSUER", "https://token.actions.githubusercontent.com"
+              ).strip()
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip() or None
+
+              try:
+                  retry_attempts = int(os.environ.get("ATTESTATION_RETRY_ATTEMPTS", "4"))
+                  retry_delay = float(os.environ.get("ATTESTATION_RETRY_DELAY_SECONDS", "8"))
+              except ValueError:
+                  retry_attempts = 4
+                  retry_delay = 8.0
+
+              if not REPO_RE.match(repo):
+                  print(f"::error::REPOSITORY inválido: {repo!r}", file=sys.stderr)
+                  return 1
+              if not SHA40_RE.match(event_head_sha):
+                  print(f"::error::EVENT_HEAD_SHA inválido: {event_head_sha!r}", file=sys.stderr)
+                  return 1
+
+              target_url = f"{server_url}/{repo}/actions"
+              if POS_INT_RE.match(wf_run_id) and POS_INT_RE.match(wf_run_attempt):
+                  target_url = f"{server_url}/{repo}/actions/runs/{wf_run_id}/attempts/{wf_run_attempt}"
+
+              gh = GitHubCLI()
+              passed = False
+              reason = "Bloqueado: error interno no clasificado al evaluar SoD."
+              provenance: ProvenanceResult | None = None
+              review_eval: ReviewEvaluation | None = None
+
+              try:
+                  if not POS_INT_RE.match(repo_id_str):
+                      raise SoDBlockError(f"REPOSITORY_ID inválido: {repo_id_str!r}.")
+                  if not POS_INT_RE.match(pr_number_str):
+                      raise SoDBlockError(f"PR_NUMBER inválido: {pr_number_str!r}.")
+
+                  passed, reason, provenance, review_eval = evaluate_sod(
+                      gh,
+                      server_url=server_url,
+                      repo=repo,
+                      repo_id=int(repo_id_str),
+                      pr_number=int(pr_number_str),
+                      event_head_sha=event_head_sha,
+                      event_name=event_name,
+                      event_action=event_action,
+                      agent_app_slug=agent_app_slug,
+                      expected_workflow_path=expected_wf_path,
+                      expected_predicate_type=expected_pred_type,
+                      expected_oidc_issuer=expected_issuer,
+                      retry_attempts=retry_attempts,
+                      retry_delay_seconds=retry_delay,
+                  )
+              except SoDBlockError as exc:
+                  passed = False
+                  reason = str(exc)
+                  if not reason.startswith("Bloqueado"):
+                      reason = f"Bloqueado: {reason}"
+              except Exception as exc:  # fail closed on any unexpected error
+                  passed = False
+                  reason = f"Bloqueado: error inesperado verificando SoD ({type(exc).__name__}: {exc})."
+
+              publish_error: str | None = None
+              try:
+                  publish_commit_status(
+                      gh,
+                      repo=repo,
+                      head_sha=event_head_sha,
+                      context=status_context,
+                      passed=passed,
+                      description=reason,
+                      target_url=target_url,
+                  )
+              except Exception as exc:
+                  publish_error = f"No se pudo publicar el commit status '{status_context}' sobre {event_head_sha}: {exc}"
+
+              write_step_summary(
+                  summary_path,
+                  passed=passed and publish_error is None,
+                  reason=reason if publish_error is None else f"{reason} | {publish_error}",
+                  repo=repo,
+                  pr_number=pr_number_str,
+                  head_sha=event_head_sha,
+                  event_name=event_name,
+                  event_action=event_action,
+                  status_context=status_context,
+                  provenance=provenance,
+                  review_eval=review_eval,
+              )
+
+              if publish_error is not None:
+                  print(f"::error::{publish_error}", file=sys.stderr)
+                  return 1
+
+              if passed:
+                  print(reason)
+                  return 0
+
+              print(f"::error::{reason}", file=sys.stderr)
+              return 1
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
