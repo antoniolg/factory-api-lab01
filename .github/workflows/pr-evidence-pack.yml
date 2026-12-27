@@ -1,0 +1,140 @@
+name: PR Evidence Pack
+
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: pr-evidence-pack-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci-evidence:
+    name: ci-evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run go vet
+        id: go-vet
+        continue-on-error: true
+        run: go vet ./...
+
+      - name: Run go test with race detector
+        id: go-test
+        continue-on-error: true
+        run: go test -race -count=1 ./...
+
+      - name: Generate evidence-pack.md
+        id: generate-evidence
+        if: ${{ !cancelled() }}
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          VET_OUTCOME: ${{ steps.go-vet.outcome }}
+          TEST_OUTCOME: ${{ steps.go-test.outcome }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "${PR_NUMBER}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid PR_NUMBER: '${PR_NUMBER}'."
+            exit 1
+          fi
+
+          if [[ -z "${BASE_REF}" ]]; then
+            echo "::error::BASE_REF must not be empty."
+            exit 1
+          fi
+
+          if [[ ! "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid HEAD_SHA: '${HEAD_SHA}'."
+            exit 1
+          fi
+
+          if [[ ! "${BASE_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid BASE_SHA: '${BASE_SHA}'."
+            exit 1
+          fi
+
+          # Resolve base reference safely without allowing option injection.
+          base_target="refs/remotes/origin/${BASE_REF}"
+          if ! git rev-parse --verify --quiet --end-of-options "${base_target}^{commit}" >/dev/null 2>&1; then
+            base_target="${BASE_SHA}"
+          fi
+
+          map_outcome() {
+            case "$1" in
+              success) echo "pass" ;;
+              failure) echo "fail" ;;
+              skipped) echo "skipped" ;;
+              *) echo "not_run" ;;
+            esac
+          }
+
+          vet_status="$(map_outcome "${VET_OUTCOME}")"
+          test_status="$(map_outcome "${TEST_OUTCOME}")"
+
+          out_dir="${RUNNER_TEMP}/evidence-pack"
+          out_file="${out_dir}/evidence-pack.md"
+          mkdir -p "${out_dir}"
+
+          go run ./scripts/ci/evidencepack \
+            -base "${base_target}" \
+            -head "${HEAD_SHA}" \
+            -out "${out_file}" \
+            -ci-check "go vet ./...=${vet_status}" \
+            -ci-check "go test -race -count=1 ./...=${test_status}"
+
+          echo "Generated evidence pack for PR #${PR_NUMBER} (base=${base_target}, head=${HEAD_SHA}, vet=${vet_status}, test=${test_status})."
+
+      - name: Upload evidence pack artifact
+        id: upload-evidence
+        if: ${{ !cancelled() && steps.generate-evidence.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-evidence-pack-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence-pack/evidence-pack.md
+          if-no-files-found: error
+          retention-days: 7
+          include-hidden-files: false
+          overwrite: false
+
+      - name: Fail job if any CI check failed
+        if: ${{ !cancelled() }}
+        env:
+          VET_OUTCOME: ${{ steps.go-vet.outcome }}
+          TEST_OUTCOME: ${{ steps.go-test.outcome }}
+          GENERATE_OUTCOME: ${{ steps.generate-evidence.outcome }}
+        run: |
+          set -euo pipefail
+
+          failed=0
+          if [[ "${VET_OUTCOME}" != "success" ]]; then
+            echo "::error::go vet ./... failed (outcome=${VET_OUTCOME})."
+            failed=1
+          fi
+          if [[ "${TEST_OUTCOME}" != "success" ]]; then
+            echo "::error::go test -race -count=1 ./... failed (outcome=${TEST_OUTCOME})."
+            failed=1
+          fi
+          if [[ "${GENERATE_OUTCOME}" != "success" ]]; then
+            echo "::error::Evidence pack generation failed (outcome=${GENERATE_OUTCOME})."
+            failed=1
+          fi
+          exit "${failed}"
