@@ -1,0 +1,38 @@
+name: Test direct push protection
+on:
+  push:
+    branches: [test/direct-push-protection]
+
+permissions: {}
+
+jobs:
+  verify-rejection:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: true
+      - name: Require GH013 for a direct push to main
+        shell: bash
+        run: |
+          set -euo pipefail
+          before=$(git rev-parse HEAD)
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit --allow-empty -m "test: verify main protection"
+          git diff --exit-code "$before" HEAD
+          log="$RUNNER_TEMP/direct-push.log"
+          if git push origin HEAD:refs/heads/main >"$log" 2>&1; then
+            echo "::error::GitHub accepted a direct push to main"
+            exit 1
+          fi
+          cat "$log"
+          grep -Fq 'GH013: Repository rule violations found for refs/heads/main' "$log"
+          grep -Fq 'Changes must be made through a pull request' "$log"
+          after=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          test "$before" = "$after"
+          echo "GH013 confirmed. main unchanged at $after" >> "$GITHUB_STEP_SUMMARY"
