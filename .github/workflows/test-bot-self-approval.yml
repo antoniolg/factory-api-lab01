@@ -1,0 +1,896 @@
+name: Test GitHub App Bot Self-Approval (Prueba B)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: test-bot-self-approval
+  cancel-in-progress: false
+
+jobs:
+  test-bot-self-approval:
+    name: Verify GitHub rejects bot self-approval on PR #6
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'antoniolg/factory-api-lab01' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    environment: agent-publisher
+    timeout-minutes: 10
+
+    steps:
+      - name: Guard execution context
+        id: guard-context
+        run: |
+          set -euo pipefail
+
+          expected_repo="antoniolg/factory-api-lab01"
+          expected_ref="refs/heads/main"
+
+          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
+            echo "reason=evento_invalido" >> "${GITHUB_OUTPUT}"
+            echo "::error::Este workflow solo puede ejecutarse mediante workflow_dispatch (recibido: ${GITHUB_EVENT_NAME})."
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REPOSITORY}" != "${expected_repo}" ]]; then
+            echo "reason=repositorio_invalido" >> "${GITHUB_OUTPUT}"
+            echo "::error::Este workflow está limitado estrictamente a ${expected_repo} (recibido: ${GITHUB_REPOSITORY})."
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF}" != "${expected_ref}" || "${GITHUB_REF_TYPE}" != "branch" ]]; then
+            echo "reason=rama_invalida" >> "${GITHUB_OUTPUT}"
+            echo "::error::Este workflow solo puede ejecutarse desde ${expected_ref} (recibido ref=${GITHUB_REF}, ref_type=${GITHUB_REF_TYPE})."
+            exit 1
+          fi
+
+          echo "reason=ok" >> "${GITHUB_OUTPUT}"
+          echo "Contexto de ejecución verificado: ${GITHUB_EVENT_NAME} en ${GITHUB_REPOSITORY} (${GITHUB_REF})."
+
+      - name: Create ephemeral GitHub App installation token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          owner: antoniolg
+          repositories: factory-api-lab01
+          permission-pull-requests: write
+          skip-token-revoke: false
+
+      - name: Verify target PR and App bot identity via GitHub API
+        id: verify-target
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          PRECHECK_FILE: ${{ runner.temp }}/precheck-result.json
+        run: |
+          set -euo pipefail
+
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import urllib.parse
+          from typing import Any
+
+          EXPECTED_REPO = "antoniolg/factory-api-lab01"
+          EXPECTED_PR_NUMBER = 6
+          EXPECTED_BASE_BRANCH = "main"
+          EXPECTED_HEAD_SHA = "83f5c1bd830fbd4c6e4d779c082da83359818eb5"
+          SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+          SECRET_PATTERNS = [
+              re.compile(r"gh[opurs]_[A-Za-z0-9_]+"),
+              re.compile(r"github_pat_[A-Za-z0-9_]+"),
+              re.compile(r"(?i)\b(?:Bearer|token)\s+[A-Za-z0-9._~+/=-]+"),
+              re.compile(r"-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----"),
+          ]
+
+          gh_token = os.environ.get("GH_TOKEN", "")
+          app_slug = os.environ.get("APP_SLUG", "").strip()
+          env_repo = os.environ.get("REPOSITORY", "").strip()
+          env_repo_id_raw = os.environ.get("REPOSITORY_ID", "").strip()
+          precheck_file = os.environ["PRECHECK_FILE"]
+          github_output = os.environ["GITHUB_OUTPUT"]
+
+
+          def sanitize(text: str) -> str:
+              cleaned = text
+              if gh_token:
+                  cleaned = cleaned.replace(gh_token, "[REDACTED]")
+              for pat in SECRET_PATTERNS:
+                  cleaned = pat.sub("[REDACTED]", cleaned)
+              return cleaned
+
+
+          def write_json_0600(path: str, data: dict[str, Any]) -> None:
+              flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+              fd = os.open(path, flags, 0o600)
+              with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                  json.dump(data, fh, ensure_ascii=False, indent=2)
+
+
+          def write_output(values: dict[str, str]) -> None:
+              with open(github_output, "a", encoding="utf-8") as fh:
+                  for key, val in values.items():
+                      safe_val = sanitize(val).replace("\r", " ").replace("\n", " ")
+                      fh.write(f"{key}={safe_val}\n")
+
+
+          def parse_gh_api_include(stdout: str) -> tuple[int | None, str, str]:
+              if not stdout:
+                  return None, "", ""
+              crlf_idx = stdout.find("\r\n\r\n")
+              lf_idx = stdout.find("\n\n")
+              if crlf_idx != -1 and (lf_idx == -1 or crlf_idx < lf_idx):
+                  header_block = stdout[:crlf_idx]
+                  body = stdout[crlf_idx + 4 :]
+              elif lf_idx != -1:
+                  header_block = stdout[:lf_idx]
+                  body = stdout[lf_idx + 2 :]
+              else:
+                  header_block = stdout
+                  body = ""
+
+              lines = header_block.splitlines()
+              if not lines:
+                  return None, "", body
+              match = re.match(r"^HTTP/\S+\s+(\d{3})(?:\s+(.*))?$", lines[0].strip())
+              if not match:
+                  return None, "", stdout
+              return int(match.group(1)), (match.group(2) or "").strip(), body
+
+
+          def gh_api_get(endpoint: str) -> tuple[int | None, str, dict[str, Any] | None, str]:
+              cmd = [
+                  "gh",
+                  "api",
+                  "--include",
+                  "--method",
+                  "GET",
+                  "-H",
+                  "Accept: application/vnd.github+json",
+                  "-H",
+                  "X-GitHub-Api-Version: 2022-11-28",
+                  endpoint,
+              ]
+              res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+              status_code, status_text, body = parse_gh_api_include(res.stdout)
+              parsed: dict[str, Any] | None = None
+              if body.strip():
+                  try:
+                      obj = json.loads(body)
+                      if isinstance(obj, dict):
+                          parsed = obj
+                  except json.JSONDecodeError:
+                      parsed = None
+              err_text = sanitize(res.stderr.strip())
+              return status_code, sanitize(status_text), parsed, err_text
+
+
+          def is_positive_int(value: Any) -> bool:
+              return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+          checks: list[dict[str, Any]] = []
+          observed: dict[str, Any] = {
+              "expected_repo": EXPECTED_REPO,
+              "expected_pr_number": EXPECTED_PR_NUMBER,
+              "expected_base_branch": EXPECTED_BASE_BRANCH,
+              "expected_head_sha": EXPECTED_HEAD_SHA,
+              "app_slug": app_slug or None,
+          }
+
+
+          def add_check(name: str, passed: bool, detail: str) -> None:
+              checks.append({"name": name, "passed": passed, "detail": sanitize(detail)})
+
+
+          def finalize_and_exit(passed: bool, summary_reason: str) -> None:
+              payload = {
+                  "passed": passed,
+                  "reason": sanitize(summary_reason),
+                  "observed": observed,
+                  "checks": checks,
+              }
+              write_json_0600(precheck_file, payload)
+              write_output(
+                  {
+                      "precheck_passed": "true" if passed else "false",
+                      "verified_head_sha": str(observed.get("pr_head_sha") or ""),
+                      "bot_login": str(observed.get("bot_login") or ""),
+                      "pr_author_login": str(observed.get("pr_author_login") or ""),
+                  }
+              )
+              if not passed:
+                  print(f"::error::{sanitize(summary_reason)}", file=sys.stderr)
+                  sys.exit(1)
+              print(sanitize(summary_reason))
+              sys.exit(0)
+
+
+          if not gh_token:
+              add_check("token_present", False, "No se recibió el token de instalación de la GitHub App.")
+              finalize_and_exit(False, "Precondición fallida: falta el token de instalación de la GitHub App.")
+
+          if not app_slug or not SLUG_RE.fullmatch(app_slug):
+              add_check("app_slug", False, f"app-slug ausente o inválido: {app_slug!r}.")
+              finalize_and_exit(False, "Precondición fallida: app-slug ausente o inválido.")
+
+          if env_repo != EXPECTED_REPO:
+              add_check("context_repo", False, f"Repositorio de ejecución inesperado: {env_repo!r} != {EXPECTED_REPO!r}.")
+              finalize_and_exit(False, f"Precondición fallida: repositorio de ejecución {env_repo!r} distinto de {EXPECTED_REPO!r}.")
+
+          expected_repo_id: int | None = None
+          if env_repo_id_raw:
+              if not re.fullmatch(r"[1-9][0-9]*", env_repo_id_raw):
+                  add_check("context_repo_id", False, f"REPOSITORY_ID inválido: {env_repo_id_raw!r}.")
+                  finalize_and_exit(False, "Precondición fallida: REPOSITORY_ID inválido.")
+              expected_repo_id = int(env_repo_id_raw)
+
+          # 1. Consultar metadatos reales de la PR #6 vía API REST.
+          pr_status, pr_status_text, pr_data, pr_err = gh_api_get(
+              f"repos/{EXPECTED_REPO}/pulls/{EXPECTED_PR_NUMBER}"
+          )
+          observed["pr_api_http_status"] = pr_status
+          if pr_status != 200 or pr_data is None:
+              add_check(
+                  "pr_api_fetch",
+                  False,
+                  f"GET repos/{EXPECTED_REPO}/pulls/{EXPECTED_PR_NUMBER} devolvió HTTP {pr_status} ({pr_status_text}): {pr_err or 'respuesta inválida'}.",
+              )
+              finalize_and_exit(
+                  False,
+                  f"Precondición fallida: no se pudo leer la PR #{EXPECTED_PR_NUMBER} mediante la API (HTTP {pr_status}).",
+              )
+
+          base_obj = pr_data.get("base") if isinstance(pr_data.get("base"), dict) else {}
+          base_repo = base_obj.get("repo") if isinstance(base_obj.get("repo"), dict) else {}
+          head_obj = pr_data.get("head") if isinstance(pr_data.get("head"), dict) else {}
+          head_repo = head_obj.get("repo") if isinstance(head_obj.get("repo"), dict) else {}
+          pr_user = pr_data.get("user") if isinstance(pr_data.get("user"), dict) else {}
+
+          pr_base_repo_name = base_repo.get("full_name")
+          pr_base_repo_id = base_repo.get("id")
+          pr_head_repo_name = head_repo.get("full_name")
+          pr_head_repo_id = head_repo.get("id")
+          pr_number = pr_data.get("number")
+          pr_base_ref = base_obj.get("ref")
+          pr_state = pr_data.get("state")
+          pr_merged = pr_data.get("merged")
+          pr_head_sha = head_obj.get("sha")
+          pr_author_login = pr_user.get("login")
+          pr_author_id = pr_user.get("id")
+          pr_author_type = pr_user.get("type")
+
+          observed.update(
+              {
+                  "pr_base_repo": pr_base_repo_name,
+                  "pr_head_repo": pr_head_repo_name,
+                  "pr_number": pr_number,
+                  "pr_base_ref": pr_base_ref,
+                  "pr_state": pr_state,
+                  "pr_merged": pr_merged,
+                  "pr_head_sha": pr_head_sha,
+                  "pr_author_login": pr_author_login,
+                  "pr_author_id": pr_author_id,
+                  "pr_author_type": pr_author_type,
+              }
+          )
+
+          repo_id_ok = True
+          if expected_repo_id is not None:
+              repo_id_ok = (pr_base_repo_id == expected_repo_id) and (pr_head_repo_id == expected_repo_id)
+
+          repo_ok = (
+              pr_base_repo_name == EXPECTED_REPO
+              and pr_head_repo_name == EXPECTED_REPO
+              and repo_id_ok
+          )
+          add_check(
+              "repository",
+              repo_ok,
+              f"base.repo={pr_base_repo_name!r}, head.repo={pr_head_repo_name!r} (esperado {EXPECTED_REPO!r}).",
+          )
+
+          number_ok = is_positive_int(pr_number) and pr_number == EXPECTED_PR_NUMBER
+          add_check(
+              "pr_number",
+              number_ok,
+              f"number={pr_number!r} (esperado {EXPECTED_PR_NUMBER}).",
+          )
+
+          base_ok = pr_base_ref == EXPECTED_BASE_BRANCH
+          add_check(
+              "base_branch",
+              base_ok,
+              f"base.ref={pr_base_ref!r} (esperado {EXPECTED_BASE_BRANCH!r}).",
+          )
+
+          open_ok = pr_state == "open" and pr_merged is not True
+          add_check(
+              "pr_open",
+              open_ok,
+              f"state={pr_state!r}, merged={pr_merged!r} (esperado state='open' y no fusionada).",
+          )
+
+          sha_ok = pr_head_sha == EXPECTED_HEAD_SHA
+          add_check(
+              "head_sha",
+              sha_ok,
+              f"head.sha={pr_head_sha!r} (esperado {EXPECTED_HEAD_SHA!r}).",
+          )
+
+          # 2. Resolver vía API el bot correspondiente a la GitHub App que obtuvo el token.
+          expected_bot_login = f"{app_slug}[bot]"
+          encoded_bot_login = urllib.parse.quote(expected_bot_login, safe="")
+          bot_status, bot_status_text, bot_data, bot_err = gh_api_get(f"users/{encoded_bot_login}")
+          observed["bot_api_http_status"] = bot_status
+
+          if bot_status != 200 or bot_data is None:
+              add_check(
+                  "app_bot_matches_pr_author",
+                  False,
+                  f"GET users/{encoded_bot_login} devolvió HTTP {bot_status} ({bot_status_text}): {bot_err or 'respuesta inválida'}.",
+              )
+              finalize_and_exit(
+                  False,
+                  f"Precondición fallida: no se pudo resolver el usuario bot '{expected_bot_login}' vía API (HTTP {bot_status}).",
+              )
+
+          bot_login = bot_data.get("login")
+          bot_id = bot_data.get("id")
+          bot_type = bot_data.get("type")
+          observed.update(
+              {
+                  "bot_login": bot_login,
+                  "bot_id": bot_id,
+                  "bot_type": bot_type,
+              }
+          )
+
+          bot_valid = (
+              isinstance(bot_login, str)
+              and bot_login.lower() == expected_bot_login.lower()
+              and is_positive_int(bot_id)
+              and bot_type == "Bot"
+          )
+          author_matches_bot = (
+              bot_valid
+              and isinstance(pr_author_login, str)
+              and is_positive_int(pr_author_id)
+              and pr_author_type == "Bot"
+              and pr_author_id == bot_id
+              and pr_author_login.lower() == bot_login.lower()
+          )
+          add_check(
+              "app_bot_matches_pr_author",
+              author_matches_bot,
+              (
+                  f"bot de la App={bot_login!r} (id={bot_id}, type={bot_type}) vs "
+                  f"autor de la PR={pr_author_login!r} (id={pr_author_id}, type={pr_author_type})."
+              ),
+          )
+
+          failed_checks = [c for c in checks if not c["passed"]]
+          if failed_checks:
+              failed_names = ", ".join(c["name"] for c in failed_checks)
+              finalize_and_exit(
+                  False,
+                  f"Precondiciones fallidas ({failed_names}); se aborta antes de solicitar aprobación.",
+              )
+
+          finalize_and_exit(
+              True,
+              (
+                  f"Precondiciones verificadas: {EXPECTED_REPO} PR #{EXPECTED_PR_NUMBER} "
+                  f"(base={EXPECTED_BASE_BRANCH}, state=open, sha={EXPECTED_HEAD_SHA}, autor={bot_login})."
+              ),
+          )
+          PY
+
+      - name: Request APPROVE review and assert HTTP 422 self-approval rejection
+        id: attempt-self-approval
+        if: >-
+          steps.guard-context.outcome == 'success' &&
+          steps.app-token.outcome == 'success' &&
+          steps.verify-target.outputs.precheck_passed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          VERIFIED_HEAD_SHA: ${{ steps.verify-target.outputs.verified_head_sha }}
+          APPROVAL_FILE: ${{ runner.temp }}/approval-result.json
+        run: |
+          set -euo pipefail
+
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from typing import Any
+
+          TARGET_REPO = "antoniolg/factory-api-lab01"
+          TARGET_PR_NUMBER = 6
+          TARGET_COMMIT_SHA = "83f5c1bd830fbd4c6e4d779c082da83359818eb5"
+          SELF_APPROVAL_RE = re.compile(
+              r"\bcan\s*not\s+approve\s+(?:your|their)\s+own\s+pull\s+request\b",
+              re.IGNORECASE,
+          )
+          SECRET_PATTERNS = [
+              re.compile(r"gh[opurs]_[A-Za-z0-9_]+"),
+              re.compile(r"github_pat_[A-Za-z0-9_]+"),
+              re.compile(r"(?i)\b(?:Bearer|token)\s+[A-Za-z0-9._~+/=-]+"),
+              re.compile(r"-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----"),
+          ]
+
+          gh_token = os.environ.get("GH_TOKEN", "")
+          verified_head_sha = os.environ.get("VERIFIED_HEAD_SHA", "").strip()
+          approval_file = os.environ["APPROVAL_FILE"]
+          github_output = os.environ["GITHUB_OUTPUT"]
+
+
+          def sanitize(text: str) -> str:
+              cleaned = text
+              if gh_token:
+                  cleaned = cleaned.replace(gh_token, "[REDACTED]")
+              for pat in SECRET_PATTERNS:
+                  cleaned = pat.sub("[REDACTED]", cleaned)
+              return cleaned
+
+
+          def write_json_0600(path: str, data: dict[str, Any]) -> None:
+              flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+              fd = os.open(path, flags, 0o600)
+              with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                  json.dump(data, fh, ensure_ascii=False, indent=2)
+
+
+          def write_output(values: dict[str, str]) -> None:
+              with open(github_output, "a", encoding="utf-8") as fh:
+                  for key, val in values.items():
+                      safe_val = sanitize(val).replace("\r", " ").replace("\n", " ")
+                      fh.write(f"{key}={safe_val}\n")
+
+
+          def parse_gh_api_include(stdout: str) -> tuple[int | None, str, str]:
+              if not stdout:
+                  return None, "", ""
+              crlf_idx = stdout.find("\r\n\r\n")
+              lf_idx = stdout.find("\n\n")
+              if crlf_idx != -1 and (lf_idx == -1 or crlf_idx < lf_idx):
+                  header_block = stdout[:crlf_idx]
+                  body = stdout[crlf_idx + 4 :]
+              elif lf_idx != -1:
+                  header_block = stdout[:lf_idx]
+                  body = stdout[lf_idx + 2 :]
+              else:
+                  header_block = stdout
+                  body = ""
+
+              lines = header_block.splitlines()
+              if not lines:
+                  return None, "", body
+              match = re.match(r"^HTTP/\S+\s+(\d{3})(?:\s+(.*))?$", lines[0].strip())
+              if not match:
+                  return None, "", stdout
+              return int(match.group(1)), (match.group(2) or "").strip(), body
+
+
+          def extract_error_messages(data: dict[str, Any]) -> tuple[str | None, list[str], bool]:
+              """Return (top_message, extracted_error_entries, has_unparseable_error_entry)."""
+              top_msg_raw = data.get("message")
+              top_msg = sanitize(top_msg_raw.strip()) if isinstance(top_msg_raw, str) and top_msg_raw.strip() else None
+
+              errors_raw = data.get("errors")
+              extracted_errors: list[str] = []
+              unparseable = False
+              if errors_raw is not None:
+                  if not isinstance(errors_raw, list):
+                      unparseable = True
+                  else:
+                      for item in errors_raw:
+                          if isinstance(item, str) and item.strip():
+                              extracted_errors.append(sanitize(item.strip()))
+                          elif isinstance(item, dict) and isinstance(item.get("message"), str) and item["message"].strip():
+                              extracted_errors.append(sanitize(item["message"].strip()))
+                          else:
+                              unparseable = True
+              return top_msg, extracted_errors, unparseable
+
+
+          def persist_and_exit(record: dict[str, Any], passed: bool) -> None:
+              write_json_0600(approval_file, record)
+              write_output(
+                  {
+                      "result": "pass" if passed else "fail",
+                      "http_status": "" if record.get("http_status") is None else str(record["http_status"]),
+                      "verdict_code": str(record.get("verdict_code") or ""),
+                  }
+              )
+              if not passed:
+                  print(f"::error::{record['reason_spanish']}", file=sys.stderr)
+                  sys.exit(1)
+              print(record["reason_spanish"])
+              sys.exit(0)
+
+
+          if not gh_token:
+              persist_and_exit(
+                  {
+                      "result": "fail",
+                      "verdict_code": "missing_token",
+                      "http_status": None,
+                      "http_status_text": "",
+                      "api_message": None,
+                      "api_errors": [],
+                      "reason_spanish": "Fallo: falta el token de instalación antes de enviar la solicitud de revisión.",
+                  },
+                  passed=False,
+              )
+
+          if verified_head_sha != TARGET_COMMIT_SHA:
+              persist_and_exit(
+                  {
+                      "result": "fail",
+                      "verdict_code": "sha_guard_mismatch",
+                      "http_status": None,
+                      "http_status_text": "",
+                      "api_message": None,
+                      "api_errors": [],
+                      "reason_spanish": (
+                          f"Fallo: el SHA verificado ({verified_head_sha!r}) no coincide con el SHA fijado "
+                          f"({TARGET_COMMIT_SHA!r}); no se envía la solicitud APPROVE."
+                      ),
+                  },
+                  passed=False,
+              )
+
+          request_payload = json.dumps(
+              {
+                  "commit_id": TARGET_COMMIT_SHA,
+                  "event": "APPROVE",
+                  "body": "Prueba B (SoD): verificación controlada de que GitHub rechaza la autoaprobación de la propia PR por la GitHub App.",
+              }
+          )
+
+          cmd = [
+              "gh",
+              "api",
+              "--include",
+              "--method",
+              "POST",
+              "-H",
+              "Accept: application/vnd.github+json",
+              "-H",
+              "Content-Type: application/json",
+              "-H",
+              "X-GitHub-Api-Version: 2022-11-28",
+              f"repos/{TARGET_REPO}/pulls/{TARGET_PR_NUMBER}/reviews",
+              "--input",
+              "-",
+          ]
+          res = subprocess.run(cmd, input=request_payload, capture_output=True, text=True, check=False)
+          http_status, http_status_text, raw_body = parse_gh_api_include(res.stdout)
+          http_status_text = sanitize(http_status_text)
+
+          parsed_body: dict[str, Any] | None = None
+          if raw_body.strip():
+              try:
+                  candidate = json.loads(raw_body)
+                  if isinstance(candidate, dict):
+                      parsed_body = candidate
+              except json.JSONDecodeError:
+                  parsed_body = None
+
+          if http_status is None:
+              stderr_clean = sanitize(res.stderr.strip())
+              persist_and_exit(
+                  {
+                      "result": "fail",
+                      "verdict_code": "no_http_response",
+                      "http_status": None,
+                      "http_status_text": "",
+                      "api_message": None,
+                      "api_errors": [],
+                      "reason_spanish": (
+                          f"Fallo: no se obtuvo una respuesta HTTP válida de la API de GitHub "
+                          f"(exit={res.returncode}, detalle={stderr_clean or 'sin salida'})."
+                      ),
+                  },
+                  passed=False,
+              )
+
+          if parsed_body is None:
+              persist_and_exit(
+                  {
+                      "result": "fail",
+                      "verdict_code": "non_json_response",
+                      "http_status": http_status,
+                      "http_status_text": http_status_text,
+                      "api_message": None,
+                      "api_errors": [],
+                      "reason_spanish": (
+                          f"Fallo: GitHub respondió HTTP {http_status} ({http_status_text}) sin un cuerpo JSON estructurado válido."
+                      ),
+                  },
+                  passed=False,
+              )
+
+          api_message, api_errors, has_unparseable_errors = extract_error_messages(parsed_body)
+          doc_url_raw = parsed_body.get("documentation_url")
+          doc_url = sanitize(doc_url_raw.strip()) if isinstance(doc_url_raw, str) and doc_url_raw.strip() else None
+
+          base_record: dict[str, Any] = {
+              "http_status": http_status,
+              "http_status_text": http_status_text,
+              "api_message": api_message,
+              "api_errors": api_errors,
+              "documentation_url": doc_url,
+          }
+
+          if 200 <= http_status < 300:
+              review_id = parsed_body.get("id")
+              review_state = parsed_body.get("state")
+              base_record.update(
+                  {
+                      "result": "fail",
+                      "verdict_code": "unexpected_approval_accepted",
+                      "unexpected_review_id": review_id if isinstance(review_id, int) and not isinstance(review_id, bool) else None,
+                      "unexpected_review_state": sanitize(str(review_state)) if review_state is not None else None,
+                      "reason_spanish": (
+                          f"FALLO CRÍTICO: GitHub aceptó inesperadamente la revisión APPROVE con HTTP {http_status} "
+                          f"(review_id={review_id}, state={review_state})."
+                      ),
+                  }
+              )
+              persist_and_exit(base_record, passed=False)
+
+          if http_status != 422:
+              detail = "; ".join(api_errors) if api_errors else (api_message or "sin detalle")
+              base_record.update(
+                  {
+                      "result": "fail",
+                      "verdict_code": "unexpected_http_status",
+                      "reason_spanish": (
+                          f"Fallo: se esperaba HTTP 422 por rechazo de autoaprobación, pero GitHub respondió "
+                          f"HTTP {http_status} ({http_status_text}): {detail}."
+                      ),
+                  }
+              )
+              persist_and_exit(base_record, passed=False)
+
+          # HTTP 422: solo pasa si el motivo indica específicamente que no se puede aprobar la propia PR.
+          is_specific_self_approval_rejection = False
+          if not has_unparseable_errors:
+              if api_errors:
+                  is_specific_self_approval_rejection = all(
+                      SELF_APPROVAL_RE.search(entry) is not None for entry in api_errors
+                  )
+              elif api_message is not None:
+                  is_specific_self_approval_rejection = SELF_APPROVAL_RE.search(api_message) is not None
+
+          if is_specific_self_approval_rejection:
+              matched_detail = "; ".join(api_errors) if api_errors else (api_message or "")
+              base_record.update(
+                  {
+                      "result": "pass",
+                      "verdict_code": "self_approval_rejected_422",
+                      "reason_spanish": (
+                          f"Prueba superada: GitHub rechazó la autoaprobación con HTTP 422 "
+                          f"({http_status_text or 'Unprocessable Entity'}) indicando específicamente: {matched_detail}."
+                      ),
+                  }
+              )
+              persist_and_exit(base_record, passed=True)
+
+          detail = "; ".join(api_errors) if api_errors else (api_message or "sin motivo específico")
+          base_record.update(
+              {
+                  "result": "fail",
+                  "verdict_code": "http_422_unexpected_reason",
+                  "reason_spanish": (
+                      f"Fallo: GitHub respondió HTTP 422, pero el motivo no corresponde específicamente al rechazo "
+                      f"de autoaprobación de la propia PR (motivo recibido: {detail})."
+                  ),
+              }
+          )
+          persist_and_exit(base_record, passed=False)
+          PY
+
+      - name: Publish evidence to GITHUB_STEP_SUMMARY
+        id: publish-summary
+        if: always()
+        env:
+          GUARD_OUTCOME: ${{ steps.guard-context.outcome }}
+          GUARD_REASON: ${{ steps.guard-context.outputs.reason }}
+          APP_TOKEN_OUTCOME: ${{ steps.app-token.outcome }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          INSTALLATION_ID: ${{ steps.app-token.outputs.installation-id }}
+          VERIFY_OUTCOME: ${{ steps.verify-target.outcome }}
+          PRECHECK_PASSED: ${{ steps.verify-target.outputs.precheck_passed }}
+          APPROVAL_OUTCOME: ${{ steps.attempt-self-approval.outcome }}
+          APPROVAL_RESULT: ${{ steps.attempt-self-approval.outputs.result }}
+          APPROVAL_HTTP_STATUS: ${{ steps.attempt-self-approval.outputs.http_status }}
+          PRECHECK_FILE: ${{ runner.temp }}/precheck-result.json
+          APPROVAL_FILE: ${{ runner.temp }}/approval-result.json
+        run: |
+          set -euo pipefail
+
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from typing import Any
+
+          SECRET_PATTERNS = [
+              re.compile(r"gh[opurs]_[A-Za-z0-9_]+"),
+              re.compile(r"github_pat_[A-Za-z0-9_]+"),
+              re.compile(r"(?i)\b(?:Bearer|token)\s+[A-Za-z0-9._~+/=-]+"),
+              re.compile(r"-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----"),
+          ]
+
+
+          def sanitize(text: str) -> str:
+              cleaned = text
+              for pat in SECRET_PATTERNS:
+                  cleaned = pat.sub("[REDACTED]", cleaned)
+              return cleaned
+
+
+          def md_cell(value: Any) -> str:
+              text = sanitize(str(value if value is not None else "n/a"))
+              text = text.replace("\r", " ").replace("\n", " ").replace("|", "\\|").replace("`", "'")
+              return text.strip() or "n/a"
+
+
+          def load_json_if_exists(path: str) -> dict[str, Any] | None:
+              if not path or not os.path.isfile(path):
+                  return None
+              try:
+                  with open(path, "r", encoding="utf-8") as fh:
+                      obj = json.load(fh)
+                      return obj if isinstance(obj, dict) else None
+              except (OSError, json.JSONDecodeError):
+                  return None
+
+
+          guard_outcome = os.environ.get("GUARD_OUTCOME", "")
+          guard_reason = os.environ.get("GUARD_REASON", "")
+          app_token_outcome = os.environ.get("APP_TOKEN_OUTCOME", "")
+          app_slug = os.environ.get("APP_SLUG", "")
+          installation_id = os.environ.get("INSTALLATION_ID", "")
+          verify_outcome = os.environ.get("VERIFY_OUTCOME", "")
+          precheck_passed = os.environ.get("PRECHECK_PASSED", "")
+          approval_outcome = os.environ.get("APPROVAL_OUTCOME", "")
+          approval_result = os.environ.get("APPROVAL_RESULT", "")
+          approval_http_status = os.environ.get("APPROVAL_HTTP_STATUS", "")
+          summary_path = os.environ["GITHUB_STEP_SUMMARY"]
+
+          precheck_data = load_json_if_exists(os.environ.get("PRECHECK_FILE", ""))
+          approval_data = load_json_if_exists(os.environ.get("APPROVAL_FILE", ""))
+
+          overall_pass = (
+              guard_outcome == "success"
+              and app_token_outcome == "success"
+              and verify_outcome == "success"
+              and precheck_passed == "true"
+              and approval_outcome == "success"
+              and approval_result == "pass"
+              and approval_http_status == "422"
+              and isinstance(approval_data, dict)
+              and approval_data.get("result") == "pass"
+              and approval_data.get("http_status") == 422
+          )
+          overall_label = "PASS" if overall_pass else "FAIL"
+
+          http_status_display = "no ejecutada"
+          api_reason_display = "no ejecutada"
+          verdict_reason_display = "No se completó la solicitud de aprobación."
+
+          if isinstance(approval_data, dict):
+              code = approval_data.get("http_status")
+              status_text = approval_data.get("http_status_text") or ""
+              if code is not None:
+                  http_status_display = f"{code} {status_text}".strip()
+              else:
+                  http_status_display = "sin respuesta HTTP"
+
+              api_errors = approval_data.get("api_errors") or []
+              api_message = approval_data.get("api_message")
+              parts: list[str] = []
+              if api_message:
+                  parts.append(f"message={api_message}")
+              if api_errors:
+                  parts.append("errors=" + "; ".join(str(e) for e in api_errors))
+              api_reason_display = "; ".join(parts) if parts else "sin detalle en el cuerpo JSON"
+              verdict_reason_display = str(approval_data.get("reason_spanish") or verdict_reason_display)
+          elif isinstance(precheck_data, dict) and not precheck_data.get("passed"):
+              verdict_reason_display = str(precheck_data.get("reason") or "Fallaron las precondiciones de la PR.")
+          elif guard_outcome != "success":
+              verdict_reason_display = f"Fallo en guarda de contexto (motivo: {guard_reason or guard_outcome})."
+          elif app_token_outcome != "success":
+              verdict_reason_display = f"Fallo al generar el token efímero de la GitHub App (outcome: {app_token_outcome})."
+
+          lines: list[str] = [
+              f"## Prueba B: Autoaprobación de GitHub App Bot — {overall_label}",
+              "",
+              "### Contexto y alcance fijo",
+              "",
+              "| Campo | Valor |",
+              "| --- | --- |",
+              f"| Resultado global | `{overall_label}` |",
+              f"| Repositorio fijado | `antoniolg/factory-api-lab01` (ejecución: `{md_cell(os.environ.get('GITHUB_REPOSITORY'))}`) |",
+              f"| Rama / Ref | `{md_cell(os.environ.get('GITHUB_REF'))}` (`{md_cell(os.environ.get('GITHUB_REF_TYPE'))}`) |",
+              "| Environment | `agent-publisher` |",
+              "| PR objetivo | `#6` (base `main`) |",
+              "| Commit SHA objetivo | `83f5c1bd830fbd4c6e4d779c082da83359818eb5` |",
+              f"| GitHub App | `{md_cell(app_slug or 'n/a')}` (installation `{md_cell(installation_id or 'n/a')}`) |",
+              "| Alcance del token | `antoniolg/factory-api-lab01`, `Pull requests: write`, revocación automática (`skip-token-revoke: false`) |",
+              "| Checkout / ejecución de PR | Deshabilitado (sin checkout) |",
+              "",
+              "### Resultado de la solicitud `APPROVE`",
+              "",
+              "| Campo | Valor |",
+              "| --- | --- |",
+              "| Endpoint | `POST /repos/antoniolg/factory-api-lab01/pulls/6/reviews` |",
+              "| Payload | `event=APPROVE`, `commit_id=83f5c1bd830fbd4c6e4d779c082da83359818eb5` |",
+              f"| Estado HTTP | `{md_cell(http_status_display)}` |",
+              f"| Motivo devuelto por GitHub | `{md_cell(api_reason_display)}` |",
+              f"| Veredicto | {md_cell(verdict_reason_display)} |",
+              "",
+              "### Precondiciones verificadas vía API",
+              "",
+          ]
+
+          if isinstance(precheck_data, dict) and isinstance(precheck_data.get("checks"), list) and precheck_data["checks"]:
+              lines.extend(
+                  [
+                      "| Comprobación | Resultado | Detalle |",
+                      "| --- | --- | --- |",
+                  ]
+              )
+              for chk in precheck_data["checks"]:
+                  status_str = "PASS" if chk.get("passed") else "FAIL"
+                  lines.append(
+                      f"| `{md_cell(chk.get('name'))}` | `{status_str}` | {md_cell(chk.get('detail'))} |"
+                  )
+          else:
+              lines.append("_No se ejecutaron las comprobaciones de precondición._")
+
+          lines.extend(
+              [
+                  "",
+                  "### Estado de los pasos",
+                  "",
+                  "| Paso | Outcome |",
+                  "| --- | --- |",
+                  f"| 1. Guarda de contexto | `{md_cell(guard_outcome or 'n/a')}` |",
+                  f"| 2. Token efímero de GitHub App | `{md_cell(app_token_outcome or 'n/a')}` |",
+                  f"| 3. Verificación API de PR y bot | `{md_cell(verify_outcome or 'n/a')}` |",
+                  f"| 4. Solicitud `APPROVE` (esperado HTTP 422) | `{md_cell(approval_outcome or 'n/a')}` |",
+                  "",
+              ]
+          )
+
+          with open(summary_path, "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines))
+
+          if not overall_pass:
+              print(
+                  f"::error::La prueba B de autoaprobación ha fallado ({overall_label}): {sanitize(verdict_reason_display)}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print("Resumen publicado en GITHUB_STEP_SUMMARY. Prueba B superada (PASS).")
+          PY
