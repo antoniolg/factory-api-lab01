@@ -30,6 +30,29 @@ You can also run the standalone idempotent seeder:
 go run ./cmd/seed --db ./data/factory_campus.db
 ```
 
+## Health Check Endpoint
+
+`GET /healthz` is an unauthenticated liveness/readiness probe that verifies the API process is up and can reach the SQLite database. It echoes the `X-Request-Id` header when provided.
+
+Request:
+
+```bash
+curl -s http://localhost:8080/healthz | jq
+```
+
+Expected response when the database responds (`HTTP 200 OK`):
+
+```json
+{
+  "status": "ok",
+  "version": "1.0.0-day0",
+  "db": "ok",
+  "time": "2026-12-30T10:15:42Z"
+}
+```
+
+If the database ping fails, the endpoint responds with `HTTP 503 Service Unavailable` and the same shape with `"status": "degraded"` and `"db": "error"`.
+
 ## Synthetic Demo Accounts
 
 All seeded accounts share the local development password **`DemoCampus2027!`**:
