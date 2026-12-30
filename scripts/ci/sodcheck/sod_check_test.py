@@ -178,9 +178,13 @@ def make_verified_attestation(
     signer_path: str = WORKFLOW_SIGNER_PATH,
     runner_env: str = "github-hosted",
     trigger: str = "workflow_dispatch",
+    build_trigger: str | None = None,
     predicate_type: str = PREDICATE_TYPE,
     oidc_issuer: str = OIDC_ISSUER,
     subject_sha256: str | None = None,
+    predicate_trigger_event: Any = ...,
+    predicate_requester_id: Any = ...,
+    predicate_trigger_label: Any = ...,
 ) -> dict[str, Any]:
     if subject_sha256 is None:
         subject_sha256 = hashlib.sha256(
@@ -188,7 +192,22 @@ def make_verified_attestation(
         ).hexdigest()
     c_run_id = run_id if cert_run_id is None else cert_run_id
     c_attempt = run_attempt if cert_run_attempt is None else cert_run_attempt
+    c_build_trigger = trigger if build_trigger is None else build_trigger
     signer_uri = f"{SERVER_URL}/{REPO}/{signer_path}@{signer_ref}"
+    predicate: dict[str, Any] = {
+        "repository_id": repo_id,
+        "issue_number": issue_number,
+        "pr_number": pr_number,
+        "head_sha": head_sha,
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+    }
+    if predicate_trigger_event is not ...:
+        predicate["trigger_event"] = predicate_trigger_event
+    if predicate_requester_id is not ...:
+        predicate["requester_id"] = predicate_requester_id
+    if predicate_trigger_label is not ...:
+        predicate["trigger_label"] = predicate_trigger_label
     return {
         "verificationResult": {
             "signature": {
@@ -200,7 +219,7 @@ def make_verified_attestation(
                     "githubWorkflowRepository": REPO,
                     "githubWorkflowRef": signer_ref,
                     "githubWorkflowTrigger": trigger,
-                    "buildTrigger": trigger,
+                    "buildTrigger": c_build_trigger,
                     "buildSignerURI": signer_uri,
                     "subjectAlternativeName": signer_uri,
                     "runnerEnvironment": runner_env,
@@ -216,14 +235,7 @@ def make_verified_attestation(
                         "digest": {"sha256": subject_sha256},
                     }
                 ],
-                "predicate": {
-                    "repository_id": repo_id,
-                    "issue_number": issue_number,
-                    "pr_number": pr_number,
-                    "head_sha": head_sha,
-                    "run_id": run_id,
-                    "run_attempt": run_attempt,
-                },
+                "predicate": predicate,
             },
         }
     }
@@ -833,6 +845,445 @@ class AppPRProvenanceAndSoDTests(unittest.TestCase):
             run_eval(gh, pr_number=10, event_head_sha=SHA_A)
         self.assertIn("ya fue sustituido", str(ctx.exception))
 
+    def test_app_pr_new_workflow_dispatch_predicate_passes_and_blocks_self_approval(self) -> None:
+        att1 = make_run_attempt(
+            run_id=61964079348,
+            attempt=1,
+            actor=ALICE,
+            triggering_actor=ALICE,
+            event="workflow_dispatch",
+        )
+        verified_att = make_verified_attestation(
+            pr_number=21,
+            issue_number=12,
+            head_sha=SHA_A,
+            run_id=61964079348,
+            run_attempt=1,
+            trigger="workflow_dispatch",
+            predicate_trigger_event="workflow_dispatch",
+            predicate_requester_id=ALICE["id"],
+        )
+
+        # Self-approval by requester ALICE is blocked.
+        gh_self = MockGitHubCLI(
+            routes=self._app_routes(
+                pr_number=21,
+                issue_number=12,
+                run_id=61964079348,
+                attempts=[att1],
+                reviews=[make_review(1, ALICE, "APPROVED", SHA_A, "2026-12-30T10:00:00Z")],
+                perms={"alice": {"permission": "admin", "role_name": "admin"}},
+            ),
+            attestation_responses=[(True, [verified_att], "")],
+        )
+        passed, msg, _, _ = run_eval(gh_self, pr_number=21, event_head_sha=SHA_A)
+        self.assertFalse(passed)
+        self.assertIn("@alice", msg)
+        self.assertIn("solicitante", msg)
+
+        # Independent maintainer CAROL passes.
+        gh_ok = MockGitHubCLI(
+            routes=self._app_routes(
+                pr_number=21,
+                issue_number=12,
+                run_id=61964079348,
+                attempts=[att1],
+                reviews=[make_review(1, CAROL, "APPROVED", SHA_A, "2026-12-30T10:05:00Z")],
+                perms={"carol": {"permission": "write", "role_name": "maintain"}},
+            ),
+            attestation_responses=[(True, [verified_att], "")],
+        )
+        passed, msg, prov, _ = run_eval(gh_ok, pr_number=21, event_head_sha=SHA_A)
+        self.assertTrue(passed, msg)
+        self.assertEqual(prov.attestation_info["trigger_event"], "workflow_dispatch")
+        self.assertEqual(prov.attestation_info["requester_id"], ALICE["id"])
+        self.assertIsNone(prov.attestation_info["trigger_label"])
+        self.assertFalse(prov.attestation_info["legacy_predicate"])
+
+    def test_app_pr_issues_agent_ready_distinguishes_issue_author_from_labeler_and_blocks_reranners(self) -> None:
+        # Scenario: ALICE authored the issue, BOB added 'agent-ready' (requester), CAROL re-ran attempt #2.
+        att1 = make_run_attempt(
+            run_id=700001,
+            attempt=1,
+            actor=BOB,
+            triggering_actor=BOB,
+            event="issues",
+            conclusion="failure",
+        )
+        att2 = make_run_attempt(
+            run_id=700001,
+            attempt=2,
+            actor=BOB,
+            triggering_actor=CAROL,
+            event="issues",
+            conclusion="success",
+        )
+        verified_att = make_verified_attestation(
+            pr_number=30,
+            issue_number=15,
+            head_sha=SHA_A,
+            run_id=700001,
+            run_attempt=2,
+            trigger="issues",
+            predicate_trigger_event="issues",
+            predicate_requester_id=BOB["id"],
+            predicate_trigger_label="agent-ready",
+        )
+
+        # Labeler (BOB) and re-runner (CAROL) are both blocked from approving.
+        gh_self = MockGitHubCLI(
+            routes=self._app_routes(
+                pr_number=30,
+                issue_number=15,
+                run_id=700001,
+                attempts=[att1, att2],
+                reviews=[
+                    make_review(1, BOB, "APPROVED", SHA_A, "2026-12-30T10:00:00Z"),
+                    make_review(2, CAROL, "APPROVED", SHA_A, "2026-12-30T10:01:00Z"),
+                ],
+                perms={
+                    "bob": {"permission": "admin", "role_name": "admin"},
+                    "carol": {"permission": "admin", "role_name": "admin"},
+                },
+            ),
+            attestation_responses=[(True, [verified_att], "")],
+        )
+        passed, msg, prov, _ = run_eval(gh_self, pr_number=30, event_head_sha=SHA_A)
+        self.assertFalse(passed)
+        self.assertIn("@bob", msg)
+        self.assertIn("etiqueta agent-ready", msg)
+        self.assertIn("@carol", msg)
+        self.assertIn("relanzador", msg)
+        self.assertEqual(prov.attestation_info["trigger_event"], "issues")
+        self.assertEqual(prov.attestation_info["trigger_label"], "agent-ready")
+        self.assertEqual(prov.attestation_info["requester_id"], BOB["id"])
+
+        # Renamed labeler (same immutable user_id as BOB) is still blocked.
+        bob_renamed = {"id": BOB["id"], "login": "bob-new-handle", "type": "User"}
+        gh_renamed = MockGitHubCLI(
+            routes=self._app_routes(
+                pr_number=30,
+                issue_number=15,
+                run_id=700001,
+                attempts=[att1, att2],
+                reviews=[make_review(1, bob_renamed, "APPROVED", SHA_A, "2026-12-30T10:02:00Z")],
+                perms={"bob-new-handle": {"permission": "admin", "role_name": "admin"}},
+            ),
+            attestation_responses=[(True, [verified_att], "")],
+        )
+        passed, msg, _, _ = run_eval(gh_renamed, pr_number=30, event_head_sha=SHA_A)
+        self.assertFalse(passed)
+        self.assertIn("@bob-new-handle", msg)
+        self.assertIn("solicitante", msg)
+
+        # Issue author (ALICE), distinct from labeler BOB and re-runner CAROL, CAN approve independently.
+        gh_author_approves = MockGitHubCLI(
+            routes=self._app_routes(
+                pr_number=30,
+                issue_number=15,
+                run_id=700001,
+                attempts=[att1, att2],
+                reviews=[make_review(3, ALICE, "APPROVED", SHA_A, "2026-12-30T10:05:00Z")],
+                perms={"alice": {"permission": "write", "role_name": "write"}},
+            ),
+            attestation_responses=[(True, [verified_att], "")],
+        )
+        passed, msg, _, _ = run_eval(gh_author_approves, pr_number=30, event_head_sha=SHA_A)
+        self.assertTrue(passed, msg)
+        self.assertIn("@alice", msg)
+
+    def test_app_pr_issues_rejects_missing_or_wrong_label_or_legacy_shape(self) -> None:
+        att1 = make_run_attempt(run_id=700002, attempt=1, actor=BOB, triggering_actor=BOB, event="issues")
+        bad_cases = [
+            (
+                "legacy shape without new fields on issues",
+                make_verified_attestation(
+                    pr_number=31, issue_number=16, head_sha=SHA_A, run_id=700002, trigger="issues"
+                ),
+            ),
+            (
+                "wrong label name",
+                make_verified_attestation(
+                    pr_number=31,
+                    issue_number=16,
+                    head_sha=SHA_A,
+                    run_id=700002,
+                    trigger="issues",
+                    predicate_trigger_event="issues",
+                    predicate_requester_id=BOB["id"],
+                    predicate_trigger_label="bug",
+                ),
+            ),
+            (
+                "wrong case label name",
+                make_verified_attestation(
+                    pr_number=31,
+                    issue_number=16,
+                    head_sha=SHA_A,
+                    run_id=700002,
+                    trigger="issues",
+                    predicate_trigger_event="issues",
+                    predicate_requester_id=BOB["id"],
+                    predicate_trigger_label="Agent-Ready",
+                ),
+            ),
+            (
+                "missing requester_id on issues",
+                make_verified_attestation(
+                    pr_number=31,
+                    issue_number=16,
+                    head_sha=SHA_A,
+                    run_id=700002,
+                    trigger="issues",
+                    predicate_trigger_event="issues",
+                    predicate_trigger_label="agent-ready",
+                ),
+            ),
+            (
+                "mismatched predicate trigger_event on issues",
+                make_verified_attestation(
+                    pr_number=31,
+                    issue_number=16,
+                    head_sha=SHA_A,
+                    run_id=700002,
+                    trigger="issues",
+                    predicate_trigger_event="workflow_dispatch",
+                    predicate_requester_id=BOB["id"],
+                    predicate_trigger_label="agent-ready",
+                ),
+            ),
+        ]
+        for label, bad_att in bad_cases:
+            with self.subTest(case=label):
+                gh = MockGitHubCLI(
+                    routes=self._app_routes(
+                        pr_number=31, issue_number=16, run_id=700002, attempts=[att1]
+                    ),
+                    attestation_responses=[(True, [bad_att], "")],
+                )
+                with self.assertRaises(SOD.SoDBlockError):
+                    run_eval(gh, pr_number=31, event_head_sha=SHA_A)
+
+    def test_app_pr_inconsistent_events_and_requester_ids_block(self) -> None:
+        # 1. Unsupported trigger (issue_comment) or cert trigger mismatch.
+        for wf_trig, build_trig in [("issue_comment", "issue_comment"), ("issues", "workflow_dispatch")]:
+            with self.subTest(wf_trig=wf_trig, build_trig=build_trig):
+                att1 = make_run_attempt(run_id=700003, attempt=1, actor=BOB, triggering_actor=BOB, event="issues")
+                bad_att = make_verified_attestation(
+                    pr_number=32,
+                    issue_number=17,
+                    head_sha=SHA_A,
+                    run_id=700003,
+                    trigger=wf_trig,
+                    build_trigger=build_trig,
+                    predicate_trigger_event="issues",
+                    predicate_requester_id=BOB["id"],
+                    predicate_trigger_label="agent-ready",
+                )
+                gh = MockGitHubCLI(
+                    routes=self._app_routes(pr_number=32, issue_number=17, run_id=700003, attempts=[att1]),
+                    attestation_responses=[(True, [bad_att], "")],
+                )
+                with self.assertRaises(SOD.SoDBlockError) as ctx:
+                    run_eval(gh, pr_number=32, event_head_sha=SHA_A)
+                self.assertIn("trigger no autorizado", str(ctx.exception))
+
+        # 2. workflow_dispatch cert carrying trigger_label or partial predicate fields blocks.
+        att_wd = make_run_attempt(
+            run_id=700004, attempt=1, actor=ALICE, triggering_actor=ALICE, event="workflow_dispatch"
+        )
+        for desc, bad_att in [
+            (
+                "trigger_label on workflow_dispatch",
+                make_verified_attestation(
+                    pr_number=33,
+                    issue_number=18,
+                    head_sha=SHA_A,
+                    run_id=700004,
+                    trigger="workflow_dispatch",
+                    predicate_trigger_event="workflow_dispatch",
+                    predicate_requester_id=ALICE["id"],
+                    predicate_trigger_label="agent-ready",
+                ),
+            ),
+            (
+                "trigger_event without requester_id on workflow_dispatch",
+                make_verified_attestation(
+                    pr_number=33,
+                    issue_number=18,
+                    head_sha=SHA_A,
+                    run_id=700004,
+                    trigger="workflow_dispatch",
+                    predicate_trigger_event="workflow_dispatch",
+                ),
+            ),
+            (
+                "requester_id without trigger_event on workflow_dispatch",
+                make_verified_attestation(
+                    pr_number=33,
+                    issue_number=18,
+                    head_sha=SHA_A,
+                    run_id=700004,
+                    trigger="workflow_dispatch",
+                    predicate_requester_id=ALICE["id"],
+                ),
+            ),
+            (
+                "predicate trigger_event issues on workflow_dispatch cert",
+                make_verified_attestation(
+                    pr_number=33,
+                    issue_number=18,
+                    head_sha=SHA_A,
+                    run_id=700004,
+                    trigger="workflow_dispatch",
+                    predicate_trigger_event="issues",
+                    predicate_requester_id=ALICE["id"],
+                ),
+            ),
+        ]:
+            with self.subTest(case=desc):
+                gh = MockGitHubCLI(
+                    routes=self._app_routes(pr_number=33, issue_number=18, run_id=700004, attempts=[att_wd]),
+                    attestation_responses=[(True, [bad_att], "")],
+                )
+                with self.assertRaises(SOD.SoDBlockError):
+                    run_eval(gh, pr_number=33, event_head_sha=SHA_A)
+
+        # 3. Certified 'issues' vs run.event='workflow_dispatch'.
+        att_wrong_run = make_run_attempt(
+            run_id=700005, attempt=1, actor=BOB, triggering_actor=BOB, event="workflow_dispatch"
+        )
+        valid_issues_att = make_verified_attestation(
+            pr_number=34,
+            issue_number=19,
+            head_sha=SHA_A,
+            run_id=700005,
+            trigger="issues",
+            predicate_trigger_event="issues",
+            predicate_requester_id=BOB["id"],
+            predicate_trigger_label="agent-ready",
+        )
+        gh = MockGitHubCLI(
+            routes=self._app_routes(pr_number=34, issue_number=19, run_id=700005, attempts=[att_wrong_run]),
+            attestation_responses=[(True, [valid_issues_att], "")],
+        )
+        with self.assertRaises(SOD.SoDBlockError) as ctx:
+            run_eval(gh, pr_number=34, event_head_sha=SHA_A)
+        self.assertIn("no coincide con el evento certificado", str(ctx.exception))
+
+        # 4. Attempt #1 has 'workflow_dispatch' while run and attempt #2 have 'issues'.
+        att1_mismatch = make_run_attempt(
+            run_id=700006, attempt=1, actor=BOB, triggering_actor=BOB, event="workflow_dispatch", conclusion="failure"
+        )
+        att2_ok = make_run_attempt(
+            run_id=700006, attempt=2, actor=BOB, triggering_actor=CAROL, event="issues", conclusion="success"
+        )
+        att_2 = make_verified_attestation(
+            pr_number=35,
+            issue_number=20,
+            head_sha=SHA_A,
+            run_id=700006,
+            run_attempt=2,
+            trigger="issues",
+            predicate_trigger_event="issues",
+            predicate_requester_id=BOB["id"],
+            predicate_trigger_label="agent-ready",
+        )
+        gh = MockGitHubCLI(
+            routes=self._app_routes(pr_number=35, issue_number=20, run_id=700006, attempts=[att1_mismatch, att2_ok]),
+            attestation_responses=[(True, [att_2], "")],
+        )
+        with self.assertRaises(SOD.SoDBlockError) as ctx:
+            run_eval(gh, pr_number=35, event_head_sha=SHA_A)
+        self.assertIn("intento #1", str(ctx.exception))
+
+        # 5. Attested requester_id does not match run/attempt actor.
+        att_other_actor = make_run_attempt(
+            run_id=700007, attempt=1, actor=ALICE, triggering_actor=ALICE, event="issues"
+        )
+        att_req_mismatch = make_verified_attestation(
+            pr_number=36,
+            issue_number=21,
+            head_sha=SHA_A,
+            run_id=700007,
+            trigger="issues",
+            predicate_trigger_event="issues",
+            predicate_requester_id=BOB["id"],  # BOB != ALICE!
+            predicate_trigger_label="agent-ready",
+        )
+        gh = MockGitHubCLI(
+            routes=self._app_routes(pr_number=36, issue_number=21, run_id=700007, attempts=[att_other_actor]),
+            attestation_responses=[(True, [att_req_mismatch], "")],
+        )
+        with self.assertRaises(SOD.SoDBlockError) as ctx:
+            run_eval(gh, pr_number=36, event_head_sha=SHA_A)
+        self.assertIn("Evidencia incoherente", str(ctx.exception))
+
+    def test_pr6_legacy_signed_evidence_backwards_compatibility(self) -> None:
+        # Exact immutable metadata from PR #6 (legacy 6-field workflow_dispatch attestation).
+        antonio = {"id": 2178243, "login": "antoniolg", "type": "User"}
+        att1 = make_run_attempt(
+            run_id=51964079348,
+            attempt=1,
+            actor=antonio,
+            triggering_actor=antonio,
+            event="workflow_dispatch",
+        )
+        pr6_att = make_verified_attestation(
+            repo_id=1500480739,
+            pr_number=6,
+            head_sha=SHA_PR6,
+            issue_number=1,
+            run_id=51964079348,
+            run_attempt=1,
+            trigger="workflow_dispatch",
+        )
+        # Ensure legacy predicate contains ONLY the original 6 fields.
+        pred = pr6_att["verificationResult"]["statement"]["predicate"]
+        self.assertEqual(
+            set(pred.keys()),
+            {"repository_id", "issue_number", "pr_number", "head_sha", "run_id", "run_attempt"},
+        )
+
+        # Self-approval by antoniolg is blocked.
+        gh_self = MockGitHubCLI(
+            routes=self._app_routes(
+                pr_number=6,
+                issue_number=1,
+                run_id=51964079348,
+                head_sha=SHA_PR6,
+                attempts=[att1],
+                reviews=[make_review(1, antonio, "APPROVED", SHA_PR6, "2026-12-27T11:00:00Z")],
+                perms={"antoniolg": {"permission": "admin", "role_name": "admin"}},
+            ),
+            attestation_responses=[(True, [pr6_att], "")],
+        )
+        passed, msg, prov, _ = run_eval(gh_self, pr_number=6, event_head_sha=SHA_PR6)
+        self.assertFalse(passed)
+        self.assertIn("@antoniolg", msg)
+        self.assertTrue(prov.attestation_info["legacy_predicate"])
+        self.assertEqual(
+            prov.attestation_info["subject_sha256"],
+            "c3e404bb52d51e0faaf60dbd1d2f81dc21e6ea103076cd4290fc3d682d0f3d3c",
+        )
+
+        # Independent maintainer CAROL approves PR #6 -> PASSES!
+        gh_pass = MockGitHubCLI(
+            routes=self._app_routes(
+                pr_number=6,
+                issue_number=1,
+                run_id=51964079348,
+                head_sha=SHA_PR6,
+                attempts=[att1],
+                reviews=[make_review(2, CAROL, "APPROVED", SHA_PR6, "2026-12-27T11:05:00Z")],
+                perms={"carol": {"permission": "write", "role_name": "maintain"}},
+            ),
+            attestation_responses=[(True, [pr6_att], "")],
+        )
+        passed, msg, _, _ = run_eval(gh_pass, pr_number=6, event_head_sha=SHA_PR6)
+        self.assertTrue(passed, msg)
+        self.assertIn("@carol", msg)
+
 
 class EndToEndCLIExecutionTests(unittest.TestCase):
     """Execute the exact embedded workflow script as a subprocess with a fake gh CLI."""
@@ -1028,6 +1479,115 @@ class EndToEndCLIExecutionTests(unittest.TestCase):
         self.assertLessEqual(len(st["body"]["description"]), 140)
         self.assertIn("attestation", st["body"]["description"].lower())
         self.assertIn("BLOCKED (`failure`)", summary)
+
+    def test_e2e_issues_agent_ready_and_pr6_legacy_summary(self) -> None:
+        # E2E 1: issues (agent-ready) with issue author ALICE approving while labeler BOB is excluded.
+        att1 = make_run_attempt(run_id=88001, attempt=1, actor=BOB, triggering_actor=BOB, event="issues")
+        fixture = {
+            "attestation": [
+                make_verified_attestation(
+                    pr_number=40,
+                    issue_number=22,
+                    head_sha=SHA_A,
+                    run_id=88001,
+                    run_attempt=1,
+                    trigger="issues",
+                    predicate_trigger_event="issues",
+                    predicate_requester_id=BOB["id"],
+                    predicate_trigger_label="agent-ready",
+                )
+            ],
+            "routes": {
+                f"repos/{REPO}": {"id": REPO_ID, "default_branch": DEFAULT_BRANCH},
+                f"repos/{REPO}/pulls/40": make_pr(
+                    number=40,
+                    head_sha=SHA_A,
+                    head_ref="agent/issue-22-88001-1",
+                    user=APP_BOT,
+                ),
+                f"repos/{REPO}/pulls/40/commits?per_page=100": [[make_commit(SHA_A, APP_BOT)]],
+                f"repos/{REPO}/pulls/40/reviews?per_page=100": [
+                    [
+                        make_review(1, BOB, "APPROVED", SHA_A, "2026-12-30T11:00:00Z"),
+                        make_review(2, ALICE, "APPROVED", SHA_A, "2026-12-30T11:05:00Z"),
+                    ]
+                ],
+                f"repos/{REPO}/actions/runs/88001": att1,
+                f"repos/{REPO}/actions/runs/88001/attempts/1": att1,
+                f"repos/{REPO}/actions/workflows/464110420": {
+                    "id": 464110420,
+                    "path": WORKFLOW_SIGNER_PATH,
+                },
+                f"repos/{REPO}/collaborators/alice/permission": {
+                    "permission": "write",
+                    "role_name": "maintain",
+                },
+                f"repos/{REPO}/collaborators/bob/permission": {
+                    "permission": "admin",
+                    "role_name": "admin",
+                },
+            },
+        }
+        res, statuses, summary = self._run_embedded_script(
+            fixture=fixture,
+            extra_env={"PR_NUMBER": "40", "EVENT_HEAD_SHA": SHA_A},
+        )
+        self.assertEqual(res.returncode, 0, f"stderr={res.stderr}\nstdout={res.stdout}")
+        self.assertEqual(statuses[0]["body"]["state"], "success")
+        self.assertIn("`issues` (etiqueta `agent-ready`)", summary)
+        self.assertIn(f"`{BOB['id']}`", summary)
+        self.assertIn("`@alice`", summary)
+        self.assertIn("`@bob`", summary)
+
+        # E2E 2: exact PR #6 legacy attestation compatibility.
+        antonio = {"id": 2178243, "login": "antoniolg", "type": "User"}
+        att_pr6 = make_run_attempt(
+            run_id=51964079348, attempt=1, actor=antonio, triggering_actor=antonio, event="workflow_dispatch"
+        )
+        fixture_pr6 = {
+            "attestation": [
+                make_verified_attestation(
+                    repo_id=1500480739,
+                    pr_number=6,
+                    head_sha=SHA_PR6,
+                    issue_number=1,
+                    run_id=51964079348,
+                    run_attempt=1,
+                    trigger="workflow_dispatch",
+                )
+            ],
+            "routes": {
+                f"repos/{REPO}": {"id": REPO_ID, "default_branch": DEFAULT_BRANCH},
+                f"repos/{REPO}/pulls/6": make_pr(
+                    number=6,
+                    head_sha=SHA_PR6,
+                    head_ref="agent/issue-1-51964079348-1",
+                    user=APP_BOT,
+                ),
+                f"repos/{REPO}/pulls/6/commits?per_page=100": [[make_commit(SHA_PR6, APP_BOT)]],
+                f"repos/{REPO}/pulls/6/reviews?per_page=100": [
+                    [make_review(1, CAROL, "APPROVED", SHA_PR6, "2026-12-27T11:00:00Z")]
+                ],
+                f"repos/{REPO}/actions/runs/51964079348": att_pr6,
+                f"repos/{REPO}/actions/runs/51964079348/attempts/1": att_pr6,
+                f"repos/{REPO}/actions/workflows/464110420": {
+                    "id": 464110420,
+                    "path": WORKFLOW_SIGNER_PATH,
+                },
+                f"repos/{REPO}/collaborators/carol/permission": {
+                    "permission": "write",
+                    "role_name": "maintain",
+                },
+            },
+        }
+        res_pr6, statuses_pr6, summary_pr6 = self._run_embedded_script(
+            fixture=fixture_pr6,
+            extra_env={"PR_NUMBER": "6", "EVENT_HEAD_SHA": SHA_PR6},
+        )
+        self.assertEqual(res_pr6.returncode, 0, f"stderr={res_pr6.stderr}\nstdout={res_pr6.stdout}")
+        self.assertEqual(statuses_pr6[0]["body"]["state"], "success")
+        self.assertIn("`workflow_dispatch` (formato legacy)", summary_pr6)
+        self.assertIn("c3e404bb52d51e0faaf60dbd1d2f81dc21e6ea103076cd4290fc3d682d0f3d3c", summary_pr6)
 
 
 if __name__ == "__main__":

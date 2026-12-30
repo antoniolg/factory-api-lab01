@@ -68,7 +68,9 @@ jobs:
           SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
           POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
           REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-          ELIGIBLE_PERMISSIONS = {"admin", "write"}
+          ELIGIBLE_PERMISSIONS = {"admin", "maintain", "write"}
+          ALLOWED_WORKFLOW_TRIGGERS = {"workflow_dispatch", "issues"}
+          REQUIRED_ISSUE_TRIGGER_LABEL = "agent-ready"
           DECISIVE_REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
           STATUS_MAX_DESC = 140
 
@@ -164,7 +166,7 @@ jobs:
                       f"No se puede demostrar la procedencia: identidad incompleta en '{field_name}'."
                   )
               ident = Identity(user_id=uid, login=login.strip(), user_type=utype.strip())
-              if require_human and ident.user_type != "User":
+              if require_human and (ident.user_type != "User" or ident.login_lower.endswith("[bot]")):
                   raise SoDBlockError(
                       f"No se puede demostrar la procedencia humana: '{field_name}' es @{ident.login} (type={ident.user_type})."
                   )
@@ -377,9 +379,14 @@ jobs:
                           f"entrada #{idx}: githubWorkflowRef={cert.get('githubWorkflowRef')!r}"
                       )
                       continue
-                  if cert.get("githubWorkflowTrigger") != "workflow_dispatch" or cert.get("buildTrigger") != "workflow_dispatch":
+                  cert_wf_trigger = cert.get("githubWorkflowTrigger")
+                  cert_build_trigger = cert.get("buildTrigger")
+                  if (
+                      cert_wf_trigger not in ALLOWED_WORKFLOW_TRIGGERS
+                      or cert_build_trigger != cert_wf_trigger
+                  ):
                       rejection_reasons.append(
-                          f"entrada #{idx}: trigger no autorizado ({cert.get('githubWorkflowTrigger')!r}/{cert.get('buildTrigger')!r})"
+                          f"entrada #{idx}: trigger no autorizado ({cert_wf_trigger!r}/{cert_build_trigger!r})"
                       )
                       continue
                   if cert.get("buildSignerURI") != expected_signer_uri or cert.get("subjectAlternativeName") != expected_signer_uri:
@@ -444,11 +451,66 @@ jobs:
                       )
                       continue
 
+                  has_trigger_event = "trigger_event" in pred
+                  has_requester_id = "requester_id" in pred
+                  has_trigger_label = "trigger_label" in pred
+                  pred_trigger_event = pred.get("trigger_event")
+                  pred_requester_id = pred.get("requester_id")
+                  pred_trigger_label = pred.get("trigger_label")
+                  legacy_predicate = False
+
+                  if cert_wf_trigger == "issues":
+                      if pred_trigger_event != "issues":
+                          rejection_reasons.append(
+                              f"entrada #{idx}: predicate.trigger_event inválido para evento issues ({pred_trigger_event!r})"
+                          )
+                          continue
+                      if pred_trigger_label != REQUIRED_ISSUE_TRIGGER_LABEL:
+                          rejection_reasons.append(
+                              f"entrada #{idx}: predicate.trigger_label debe ser '{REQUIRED_ISSUE_TRIGGER_LABEL}' "
+                              f"(recibido {pred_trigger_label!r})"
+                          )
+                          continue
+                      if not is_strict_positive_int(pred_requester_id):
+                          rejection_reasons.append(
+                              f"entrada #{idx}: predicate.requester_id inválido para evento issues ({pred_requester_id!r})"
+                          )
+                          continue
+                  else:
+                      if has_trigger_label:
+                          rejection_reasons.append(
+                              f"entrada #{idx}: predicate.trigger_label no permitido en workflow_dispatch ({pred_trigger_label!r})"
+                          )
+                          continue
+                      if not has_trigger_event and not has_requester_id:
+                          # Backwards compatibility for pre-existing workflow_dispatch attestations (e.g., PR #6).
+                          legacy_predicate = True
+                          pred_trigger_event = "workflow_dispatch"
+                          pred_requester_id = None
+                          pred_trigger_label = None
+                      else:
+                          if pred_trigger_event != "workflow_dispatch":
+                              rejection_reasons.append(
+                                  f"entrada #{idx}: predicate.trigger_event ({pred_trigger_event!r}) "
+                                  f"no coincide con el certificado ('workflow_dispatch')"
+                              )
+                              continue
+                          if not is_strict_positive_int(pred_requester_id):
+                              rejection_reasons.append(
+                                  f"entrada #{idx}: predicate.requester_id inválido ({pred_requester_id!r})"
+                              )
+                              continue
+                          pred_trigger_label = None
+
                   valid_matches.append(
                       {
                           "run_id": cert_run_id,
                           "run_attempt": cert_run_attempt,
                           "issue_number": pred["issue_number"],
+                          "trigger_event": pred_trigger_event,
+                          "requester_id": pred_requester_id,
+                          "trigger_label": pred_trigger_label,
+                          "legacy_predicate": legacy_predicate,
                           "run_invocation_uri": run_uri,
                           "signer_uri": expected_signer_uri,
                           "subject_sha256": expected_subject_sha256,
@@ -462,7 +524,15 @@ jobs:
                   )
 
               distinct_keys = {
-                  (m["run_id"], m["run_attempt"], m["issue_number"]) for m in valid_matches
+                  (
+                      m["run_id"],
+                      m["run_attempt"],
+                      m["issue_number"],
+                      m["trigger_event"],
+                      m["requester_id"],
+                      m["trigger_label"],
+                  )
+                  for m in valid_matches
               }
               if len(distinct_keys) != 1:
                   raise SoDBlockError(
@@ -591,6 +661,10 @@ jobs:
               run_id = att["run_id"]
               run_attempt = att["run_attempt"]
               issue_number = att["issue_number"]
+              certified_event = att["trigger_event"]
+              attested_requester_id = att["requester_id"]
+              attested_trigger_label = att["trigger_label"]
+              legacy_predicate = att["legacy_predicate"]
 
               expected_branch = f"agent/issue-{issue_number}-{run_id}-{run_attempt}"
               if head_ref != expected_branch:
@@ -611,9 +685,10 @@ jobs:
                   raise SoDBlockError(
                       f"La ejecución #{run_id} no corresponde a {expected_workflow_path} (path={run_data.get('path')!r})."
                   )
-              if run_data.get("event") != "workflow_dispatch":
+              if run_data.get("event") != certified_event:
                   raise SoDBlockError(
-                      f"La ejecución #{run_id} no se lanzó mediante workflow_dispatch (event={run_data.get('event')!r})."
+                      f"La ejecución #{run_id} no coincide con el evento certificado '{certified_event}' "
+                      f"(event={run_data.get('event')!r})."
                   )
               if run_data.get("head_branch") != default_branch:
                   raise SoDBlockError(
@@ -654,9 +729,14 @@ jobs:
                               prov.executors.append(c_ident)
                           prov.add_excluded(c_ident, "ejecutor")
 
-              # Inspect EVERY attempt 1..run_attempt to capture original actor and all re-runners.
+              # Inspect EVERY attempt 1..run_attempt to capture original requester (labeler or dispatcher) and all re-runners.
               seen_req_ids: set[int] = set()
               seen_rerun_ids: set[int] = set()
+              requester_role_label = (
+                  f"solicitante (etiqueta {attested_trigger_label})"
+                  if certified_event == "issues" and attested_trigger_label
+                  else "solicitante (actor original)"
+              )
 
               for attempt_num in range(1, run_attempt + 1):
                   attempt_data = gh.api_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt_num}")
@@ -672,9 +752,10 @@ jobs:
                       raise SoDBlockError(
                           f"El intento #{attempt_num} de la ejecución #{run_id} no corresponde a {expected_workflow_path}."
                       )
-                  if attempt_data.get("event") != "workflow_dispatch":
+                  if attempt_data.get("event") != certified_event:
                       raise SoDBlockError(
-                          f"El intento #{attempt_num} de la ejecución #{run_id} no fue workflow_dispatch."
+                          f"El intento #{attempt_num} de la ejecución #{run_id} no coincide con el evento certificado "
+                          f"'{certified_event}' (event={attempt_data.get('event')!r})."
                       )
                   if attempt_data.get("head_branch") != default_branch:
                       raise SoDBlockError(
@@ -709,11 +790,23 @@ jobs:
                       require_human=True,
                   )
 
+                  if attested_requester_id is not None:
+                      if att_actor.user_id != attested_requester_id:
+                          raise SoDBlockError(
+                              f"Evidencia incoherente: el solicitante atestado (id:{attested_requester_id}) no coincide "
+                              f"con el actor del intento #{attempt_num} de run #{run_id} (@{att_actor.login}, id:{att_actor.user_id})."
+                          )
+                      if attempt_num == 1 and att_trigger.user_id != attested_requester_id:
+                          raise SoDBlockError(
+                              f"Evidencia incoherente: el solicitante atestado (id:{attested_requester_id}) no coincide "
+                              f"con el triggering_actor del intento #1 de run #{run_id} (@{att_trigger.login}, id:{att_trigger.user_id})."
+                          )
+
                   if attempt_num == 1:
                       if att_actor.user_id not in seen_req_ids:
                           seen_req_ids.add(att_actor.user_id)
                           prov.requesters.append(att_actor)
-                      prov.add_excluded(att_actor, "solicitante (actor original)")
+                      prov.add_excluded(att_actor, requester_role_label)
                       if att_trigger.user_id != att_actor.user_id:
                           if att_trigger.user_id not in seen_req_ids:
                               seen_req_ids.add(att_trigger.user_id)
@@ -723,28 +816,47 @@ jobs:
                       if att_actor.user_id not in seen_req_ids:
                           seen_req_ids.add(att_actor.user_id)
                           prov.requesters.append(att_actor)
-                      prov.add_excluded(att_actor, "solicitante (actor original)")
+                      prov.add_excluded(att_actor, requester_role_label)
 
                       if att_trigger.user_id not in seen_rerun_ids:
                           seen_rerun_ids.add(att_trigger.user_id)
                           prov.reranners.append(att_trigger)
                       prov.add_excluded(att_trigger, f"relanzador (intento #{attempt_num})")
 
-              # Cross-check run-level actor as well (fail closed if non-human).
+              # Cross-check run-level actor as well (fail closed if non-human or mismatched with attested requester_id).
               run_actor = parse_identity(
                   run_data.get("actor"),
                   field_name=f"run#{run_id}.actor",
                   require_human=True,
               )
+              if attested_requester_id is not None and run_actor.user_id != attested_requester_id:
+                  raise SoDBlockError(
+                      f"Evidencia incoherente: el solicitante atestado (id:{attested_requester_id}) no coincide "
+                      f"con el actor de la ejecución #{run_id} (@{run_actor.login}, id:{run_actor.user_id})."
+                  )
               if run_actor.user_id not in seen_req_ids:
                   seen_req_ids.add(run_actor.user_id)
                   prov.requesters.append(run_actor)
-              prov.add_excluded(run_actor, "solicitante (actor original)")
+              prov.add_excluded(run_actor, requester_role_label)
 
-              prov.notes.append(
-                  f"Attestation verificada de {expected_workflow_path}@{expected_ref} "
-                  f"(run #{run_id}, intentos 1..{run_attempt}, issue #{issue_number})."
-              )
+              if certified_event == "issues":
+                  prov.notes.append(
+                      f"Attestation verificada de {expected_workflow_path}@{expected_ref} "
+                      f"(evento issues, etiqueta {attested_trigger_label}, solicitante id:{attested_requester_id}, "
+                      f"run #{run_id}, intentos 1..{run_attempt}, issue #{issue_number}; "
+                      f"el solicitante excluido es quien añadió la etiqueta, distinto del autor de la issue)."
+                  )
+              elif legacy_predicate:
+                  prov.notes.append(
+                      f"Attestation verificada de {expected_workflow_path}@{expected_ref} "
+                      f"(evento workflow_dispatch [legacy], run #{run_id}, intentos 1..{run_attempt}, issue #{issue_number})."
+                  )
+              else:
+                  prov.notes.append(
+                      f"Attestation verificada de {expected_workflow_path}@{expected_ref} "
+                      f"(evento workflow_dispatch, solicitante id:{attested_requester_id}, "
+                      f"run #{run_id}, intentos 1..{run_attempt}, issue #{issue_number})."
+                  )
               return prov
 
 
@@ -1091,10 +1203,18 @@ jobs:
                       lines.extend(
                           [
                               f"- **Attestation firmante:** `{att['signer_uri']}`",
+                              f"- **Evento certificado:** `{att['trigger_event']}`"
+                              + (
+                                  f" (etiqueta `{att['trigger_label']}`)"
+                                  if att.get("trigger_label")
+                                  else (" (formato legacy)" if att.get("legacy_predicate") else "")
+                              ),
                               f"- **Ejecución verificada:** `{att['run_invocation_uri']}` (issue `#{att['issue_number']}`)",
                               f"- **Digest subject SHA-256:** `{att['subject_sha256']}`",
                           ]
                       )
+                      if att.get("requester_id") is not None:
+                          lines.append(f"- **ID solicitante atestado:** `{att['requester_id']}`")
                   for note in provenance.notes:
                       lines.append(f"- **Nota:** {note}")
                   lines.append("")

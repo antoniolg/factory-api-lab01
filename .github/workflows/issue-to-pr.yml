@@ -7,19 +7,527 @@ on:
         description: "GitHub issue number to implement"
         required: true
         type: number
+  issues:
+    types:
+      - labeled
 
 permissions: {}
+
+env:
+  ISSUE_GUARD_PY: |
+    import json
+    import os
+    import re
+    import subprocess
+    import sys
+    import urllib.parse
+    from dataclasses import dataclass
+    from typing import Any
+
+    POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
+    REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    ALLOWED_EVENTS = {"workflow_dispatch", "issues"}
+    ALLOWED_MODES = {"preflight", "publish", "pre-push", "pre-pr"}
+    PUBLISH_MODES = {"publish", "pre-push", "pre-pr"}
+    REQUIRED_LABEL = "agent-ready"
+    ELIGIBLE_PERMISSIONS = {"admin", "maintain", "write"}
+    INELIGIBLE_ROLES = {"read", "triage", "none"}
+
+
+    class GuardError(Exception):
+        """Fail-closed validation error for issue-to-pr guard."""
+
+
+    @dataclass(frozen=True)
+    class Identity:
+        user_id: int
+        login: str
+        user_type: str
+
+
+    def is_strict_positive_int(val: Any) -> bool:
+        return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+    def parse_identity(raw: Any, *, field_name: str, require_human: bool = False) -> Identity:
+        if not isinstance(raw, dict):
+            raise GuardError(f"Falta identidad válida en '{field_name}'.")
+        uid = raw.get("id")
+        login = raw.get("login")
+        utype = raw.get("type")
+        if (
+            not is_strict_positive_int(uid)
+            or not isinstance(login, str)
+            or not login.strip()
+            or not isinstance(utype, str)
+            or not utype.strip()
+        ):
+            raise GuardError(f"Identidad incompleta en '{field_name}'.")
+        ident = Identity(user_id=uid, login=login.strip(), user_type=utype.strip())
+        if require_human and (ident.user_type != "User" or ident.login.lower().endswith("[bot]")):
+            raise GuardError(
+                f"Identidad no humana rechazada en '{field_name}': @{ident.login} (type={ident.user_type})."
+            )
+        return ident
+
+
+    def flatten_pages(pages: Any) -> list[dict[str, Any]]:
+        if not isinstance(pages, list):
+            return []
+        items: list[dict[str, Any]] = []
+        for page in pages:
+            if isinstance(page, list):
+                for entry in page:
+                    if isinstance(entry, dict):
+                        items.append(entry)
+            elif isinstance(page, dict):
+                items.append(page)
+        return items
+
+
+    class GitHubCLI:
+        def api_json(
+            self,
+            endpoint: str,
+            *,
+            paginate: bool = False,
+            allow_404: bool = False,
+        ) -> Any:
+            cmd = ["gh", "api", "--method", "GET"]
+            if paginate:
+                cmd.extend(["--paginate", "--slurp"])
+            cmd.append(endpoint)
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                stderr_text = (res.stderr or "").strip()
+                stdout_text = (res.stdout or "").strip()
+                if allow_404 and (
+                    "HTTP 404" in stderr_text
+                    or '"status":"404"' in stdout_text.replace(" ", "")
+                    or '"status": "404"' in stdout_text
+                ):
+                    return None
+                detail = stderr_text or stdout_text or f"exit code {res.returncode}"
+                raise GuardError(f"Error consultando GitHub API (GET {endpoint}): {detail}")
+            if not (res.stdout or "").strip():
+                return None
+            try:
+                return json.loads(res.stdout)
+            except json.JSONDecodeError as exc:
+                raise GuardError(f"Respuesta JSON inválida de GitHub API (GET {endpoint}): {exc}") from exc
+
+
+    def sanitize_title(title: str) -> str:
+        cleaned = re.sub(r"\s+", " ", title).strip()
+        if not cleaned:
+            raise GuardError("El título de la issue está vacío tras normalizar.")
+        return cleaned[:140]
+
+
+    def find_duplicate_open_pr(
+        open_prs: list[dict[str, Any]],
+        *,
+        repo: str,
+        repo_id: int,
+        issue_number: int,
+    ) -> dict[str, Any] | None:
+        branch_re = re.compile(rf"^agent/issue-{issue_number}(?:-|$)")
+        close_re = re.compile(
+            rf"(?i)(?:^|[\s(])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*(?:{re.escape(repo)})?#{issue_number}(?![0-9])"
+        )
+        for pr in open_prs:
+            if not isinstance(pr, dict):
+                continue
+            if (pr.get("state") or "open") != "open":
+                continue
+            head = pr.get("head") or {}
+            head_ref = str(head.get("ref") or "")
+            head_repo_id = (head.get("repo") or {}).get("id")
+            if branch_re.match(head_ref) and (head_repo_id is None or head_repo_id == repo_id):
+                return pr
+            body = pr.get("body") or ""
+            if isinstance(body, str) and close_re.search(body):
+                return pr
+        return None
+
+
+    def evaluate_guard(
+        gh: GitHubCLI,
+        *,
+        mode: str,
+        repo: str,
+        repo_id: int,
+        event_name: str,
+        event_payload: dict[str, Any],
+        input_issue_number: str,
+        run_id: int,
+        run_attempt: int,
+        github_ref: str = "",
+        github_ref_type: str = "",
+    ) -> dict[str, Any]:
+        if mode not in ALLOWED_MODES:
+            raise GuardError(f"GUARD_MODE inválido: {mode!r}")
+        if not REPO_RE.match(repo):
+            raise GuardError(f"REPOSITORY inválido: {repo!r}")
+        if not is_strict_positive_int(repo_id):
+            raise GuardError(f"REPOSITORY_ID inválido: {repo_id!r}")
+        if not is_strict_positive_int(run_id) or not is_strict_positive_int(run_attempt):
+            raise GuardError(f"RUN_ID/RUN_ATTEMPT inválidos: {run_id!r}/{run_attempt!r}")
+        if event_name not in ALLOWED_EVENTS:
+            raise GuardError(f"Evento no admitido: {event_name!r}")
+        if not isinstance(event_payload, dict):
+            raise GuardError("El payload del evento debe ser un objeto JSON.")
+
+        if mode in PUBLISH_MODES:
+            if github_ref != "refs/heads/main" or github_ref_type != "branch":
+                raise GuardError(
+                    f"Publicación permitida solo desde refs/heads/main (ref={github_ref!r}, ref_type={github_ref_type!r})."
+                )
+
+        trigger_label = ""
+        event_title: str | None = None
+        event_body: str | None = None
+        event_sender: Identity | None = None
+
+        if event_name == "workflow_dispatch":
+            if not POS_INT_RE.match(input_issue_number):
+                raise GuardError(f"issue_number debe ser un entero positivo (recibido {input_issue_number!r}).")
+            ev_inputs = event_payload.get("inputs")
+            if isinstance(ev_inputs, dict) and "issue_number" in ev_inputs and ev_inputs["issue_number"] is not None:
+                if str(ev_inputs["issue_number"]).strip() != input_issue_number:
+                    raise GuardError(
+                        f"Inconsistencia en issue_number: input={input_issue_number!r}, event={ev_inputs['issue_number']!r}."
+                    )
+            issue_number = int(input_issue_number)
+            if event_payload.get("sender") is not None:
+                event_sender = parse_identity(
+                    event_payload.get("sender"), field_name="event.sender", require_human=True
+                )
+        else:
+            action = event_payload.get("action")
+            if action != "labeled":
+                raise GuardError(f"Acción de evento issues no admitida: {action!r} (se requiere 'labeled').")
+            label_obj = event_payload.get("label")
+            label_name = label_obj.get("name") if isinstance(label_obj, dict) else None
+            if label_name != REQUIRED_LABEL:
+                raise GuardError(
+                    f"Etiqueta recién añadida no admitida: {label_name!r} (se requiere exactamente '{REQUIRED_LABEL}')."
+                )
+            issue_obj = event_payload.get("issue")
+            if not isinstance(issue_obj, dict):
+                raise GuardError("Falta el objeto issue en el evento.")
+            if issue_obj.get("pull_request") is not None:
+                raise GuardError("El evento corresponde a una pull request, no a una issue.")
+            if issue_obj.get("state") != "open":
+                raise GuardError(f"Solo se procesan issues abiertas (estado del evento: {issue_obj.get('state')!r}).")
+            raw_num = issue_obj.get("number")
+            if not is_strict_positive_int(raw_num):
+                raise GuardError(f"Número de issue inválido en el evento: {raw_num!r}.")
+            raw_title = issue_obj.get("title")
+            if not isinstance(raw_title, str) or not raw_title.strip():
+                raise GuardError("Título de issue ausente o vacío en el evento.")
+            raw_body = issue_obj.get("body")
+            if raw_body is not None and not isinstance(raw_body, str):
+                raise GuardError("Cuerpo de issue inválido en el evento.")
+            event_sender = parse_identity(
+                event_payload.get("sender"), field_name="event.sender", require_human=True
+            )
+            issue_number = raw_num
+            event_title = raw_title
+            event_body = "" if raw_body is None else raw_body
+            trigger_label = REQUIRED_LABEL
+
+        # 1. Verify requester and every re-runner via Actions API + collaborator permission API.
+        run_data = gh.api_json(f"repos/{repo}/actions/runs/{run_id}")
+        if not isinstance(run_data, dict):
+            raise GuardError(f"No se pudo obtener la ejecución #{run_id} desde la API de GitHub.")
+        if run_data.get("id") != run_id:
+            raise GuardError(f"ID de ejecución inconsistente: esperado {run_id}, recibido {run_data.get('id')!r}.")
+        if run_data.get("event") != event_name:
+            raise GuardError(
+                f"Evento inconsistente en la ejecución #{run_id}: esperado {event_name!r}, recibido {run_data.get('event')!r}."
+            )
+        if (run_data.get("repository") or {}).get("id") != repo_id:
+            raise GuardError(f"La ejecución #{run_id} no pertenece al repositorio {repo_id}.")
+        run_actor = parse_identity(run_data.get("actor"), field_name=f"run#{run_id}.actor", require_human=True)
+
+        if event_sender is not None and event_sender.user_id != run_actor.user_id:
+            raise GuardError(
+                f"El solicitante del evento (@{event_sender.login}, id:{event_sender.user_id}) "
+                f"no coincide con el actor de la ejecución (@{run_actor.login}, id:{run_actor.user_id})."
+            )
+
+        actors_to_check: list[tuple[Identity, str]] = []
+        seen_actor_ids: set[int] = set()
+
+        def record_actor(ident: Identity, role_desc: str) -> None:
+            if ident.user_id not in seen_actor_ids:
+                seen_actor_ids.add(ident.user_id)
+                actors_to_check.append((ident, role_desc))
+
+        record_actor(run_actor, "Solicitante")
+
+        for attempt_num in range(1, run_attempt + 1):
+            att_data = gh.api_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt_num}")
+            if not isinstance(att_data, dict):
+                raise GuardError(f"No se pudo obtener el intento #{attempt_num} de la ejecución #{run_id}.")
+            if att_data.get("id") != run_id or att_data.get("run_attempt") != attempt_num:
+                raise GuardError(f"Metadatos inconsistentes en run #{run_id} intento #{attempt_num}.")
+            if att_data.get("event") != event_name:
+                raise GuardError(
+                    f"Evento inconsistente en run #{run_id} intento #{attempt_num}: "
+                    f"esperado {event_name!r}, recibido {att_data.get('event')!r}."
+                )
+            if (att_data.get("repository") or {}).get("id") != repo_id:
+                raise GuardError(f"El intento #{attempt_num} de run #{run_id} no pertenece al repositorio {repo_id}.")
+
+            att_actor = parse_identity(
+                att_data.get("actor"),
+                field_name=f"run#{run_id}.attempt#{attempt_num}.actor",
+                require_human=True,
+            )
+            att_trigger = parse_identity(
+                att_data.get("triggering_actor"),
+                field_name=f"run#{run_id}.attempt#{attempt_num}.triggering_actor",
+                require_human=True,
+            )
+            if att_actor.user_id != run_actor.user_id:
+                raise GuardError(
+                    f"Actor inconsistente en intento #{attempt_num}: @{att_actor.login} (id:{att_actor.user_id}) != @{run_actor.login} (id:{run_actor.user_id})."
+                )
+            if attempt_num == 1 and att_trigger.user_id != run_actor.user_id:
+                raise GuardError(
+                    f"triggering_actor inconsistente en intento #1: @{att_trigger.login} (id:{att_trigger.user_id}) != @{run_actor.login} (id:{run_actor.user_id})."
+                )
+            if attempt_num > 1:
+                record_actor(att_trigger, f"Relanzador (intento #{attempt_num})")
+
+        for ident, role_desc in actors_to_check:
+            encoded_login = urllib.parse.quote(ident.login, safe="")
+            perm_data = gh.api_json(
+                f"repos/{repo}/collaborators/{encoded_login}/permission",
+                allow_404=True,
+            )
+            if not isinstance(perm_data, dict):
+                raise GuardError(f"{role_desc} @{ident.login} no tiene permisos efectivos en {repo}.")
+            perm_user = perm_data.get("user")
+            if isinstance(perm_user, dict):
+                if perm_user.get("type") != "User":
+                    raise GuardError(
+                        f"{role_desc} @{ident.login} no es una persona (type={perm_user.get('type')!r})."
+                    )
+                if is_strict_positive_int(perm_user.get("id")) and perm_user["id"] != ident.user_id:
+                    raise GuardError(
+                        f"ID de usuario inconsistente al verificar permisos de @{ident.login}."
+                    )
+            perm = str(perm_data.get("permission") or "none").strip().lower()
+            role_name = str(perm_data.get("role_name") or "").strip().lower()
+            if perm not in ELIGIBLE_PERMISSIONS or role_name in INELIGIBLE_ROLES:
+                raise GuardError(
+                    f"{role_desc} @{ident.login} sin autorización suficiente "
+                    f"(permission={perm!r}, role={role_name or perm!r}); se requiere write, maintain o admin."
+                )
+
+        # 2. Verify live issue state and integrity against event payload.
+        live_issue = gh.api_json(f"repos/{repo}/issues/{issue_number}")
+        if not isinstance(live_issue, dict) or live_issue.get("number") != issue_number:
+            raise GuardError(f"No se pudo verificar la issue #{issue_number} en la API de GitHub.")
+        if live_issue.get("pull_request") is not None:
+            raise GuardError(f"#{issue_number} es una pull request, no una issue.")
+        if live_issue.get("state") != "open":
+            raise GuardError(f"La issue #{issue_number} no está abierta (state={live_issue.get('state')!r}).")
+
+        live_title = live_issue.get("title")
+        if not isinstance(live_title, str) or not live_title.strip():
+            raise GuardError(f"La issue #{issue_number} tiene un título inválido en la API.")
+        raw_live_body = live_issue.get("body")
+        if raw_live_body is not None and not isinstance(raw_live_body, str):
+            raise GuardError(f"La issue #{issue_number} tiene un cuerpo inválido en la API.")
+        live_body = "" if raw_live_body is None else raw_live_body
+
+        if event_name == "issues":
+            live_labels = [
+                lbl.get("name")
+                for lbl in (live_issue.get("labels") or [])
+                if isinstance(lbl, dict) and isinstance(lbl.get("name"), str)
+            ]
+            if REQUIRED_LABEL not in live_labels:
+                raise GuardError(
+                    f"La etiqueta '{REQUIRED_LABEL}' fue retirada de la issue #{issue_number}; se aborta la ejecución."
+                )
+            if live_title != event_title:
+                raise GuardError(
+                    f"El título de la issue #{issue_number} cambió tras añadir '{REQUIRED_LABEL}'; se aborta la ejecución."
+                )
+            if live_body != event_body:
+                raise GuardError(
+                    f"El cuerpo de la issue #{issue_number} cambió tras añadir '{REQUIRED_LABEL}'; se aborta la ejecución."
+                )
+            effective_title = event_title
+            effective_body = event_body
+        else:
+            effective_title = live_title
+            effective_body = live_body
+
+        # 3. Prevent duplicate open proposals for this issue.
+        pr_pages = gh.api_json(f"repos/{repo}/pulls?state=open&per_page=100", paginate=True)
+        open_prs = flatten_pages(pr_pages)
+        dup_pr = find_duplicate_open_pr(open_prs, repo=repo, repo_id=repo_id, issue_number=issue_number)
+        if dup_pr is not None:
+            dup_num = dup_pr.get("number")
+            dup_ref = ((dup_pr.get("head") or {}).get("ref")) or ""
+            raise GuardError(
+                f"Ya existe una propuesta abierta para la issue #{issue_number}: PR #{dup_num} (rama {dup_ref!r})."
+            )
+
+        return {
+            "issue_number": issue_number,
+            "effective_title": effective_title,
+            "effective_body": effective_body,
+            "sanitized_title": sanitize_title(effective_title),
+            "trigger_event": event_name,
+            "trigger_label": trigger_label,
+            "requester_id": run_actor.user_id,
+            "requester_login": run_actor.login,
+            "authorized_actors": [a.login for a, _ in actors_to_check],
+        }
+
+
+    def write_github_outputs(output_path: str, values: dict[str, str]) -> None:
+        with open(output_path, "a", encoding="utf-8") as fh:
+            for key, val in values.items():
+                if "\n" in val or "\r" in val:
+                    raise GuardError(f"Valor multilínea inesperado en GITHUB_OUTPUT '{key}'.")
+                fh.write(f"{key}={val}\n")
+
+
+    def main() -> int:
+        mode = os.environ.get("GUARD_MODE", "").strip()
+        repo = os.environ.get("REPOSITORY", "").strip()
+        repo_id_str = os.environ.get("REPOSITORY_ID", "").strip()
+        event_name = os.environ.get("EVENT_NAME", "").strip()
+        input_issue_number = os.environ.get("INPUT_ISSUE_NUMBER", "").strip()
+        run_id_str = os.environ.get("RUN_ID", "").strip()
+        run_attempt_str = os.environ.get("RUN_ATTEMPT", "").strip()
+        event_path = os.environ.get("GITHUB_EVENT_PATH", "").strip()
+        github_ref = os.environ.get("GITHUB_REF", "").strip()
+        github_ref_type = os.environ.get("GITHUB_REF_TYPE", "").strip()
+
+        try:
+            if not POS_INT_RE.match(repo_id_str):
+                raise GuardError(f"REPOSITORY_ID inválido: {repo_id_str!r}")
+            if not POS_INT_RE.match(run_id_str) or not POS_INT_RE.match(run_attempt_str):
+                raise GuardError(f"RUN_ID/RUN_ATTEMPT inválidos: {run_id_str!r}/{run_attempt_str!r}")
+            if not event_path or not os.path.isfile(event_path):
+                raise GuardError(f"GITHUB_EVENT_PATH no disponible: {event_path!r}")
+            with open(event_path, "r", encoding="utf-8") as fh:
+                event_payload = json.load(fh)
+
+            result = evaluate_guard(
+                GitHubCLI(),
+                mode=mode,
+                repo=repo,
+                repo_id=int(repo_id_str),
+                event_name=event_name,
+                event_payload=event_payload,
+                input_issue_number=input_issue_number,
+                run_id=int(run_id_str),
+                run_attempt=int(run_attempt_str),
+                github_ref=github_ref,
+                github_ref_type=github_ref_type,
+            )
+
+            if mode == "preflight":
+                issue_md_path = os.environ.get("ISSUE_MD_PATH", "").strip()
+                if not issue_md_path:
+                    raise GuardError("ISSUE_MD_PATH es obligatorio en modo preflight.")
+                issue_md = (
+                    f"# GitHub Issue #{result['issue_number']}\n\n"
+                    f"## Title\n\n{result['effective_title']}\n\n"
+                    f"## Description\n\n{result['effective_body']}\n"
+                )
+                with open(issue_md_path, "w", encoding="utf-8") as fh:
+                    fh.write(issue_md)
+            elif mode == "publish":
+                output_path = os.environ.get("GITHUB_OUTPUT", "").strip()
+                if not output_path:
+                    raise GuardError("GITHUB_OUTPUT no disponible en modo publish.")
+                write_github_outputs(
+                    output_path,
+                    {
+                        "number": str(result["issue_number"]),
+                        "title": result["sanitized_title"],
+                        "trigger_event": result["trigger_event"],
+                        "trigger_label": result["trigger_label"],
+                        "requester_id": str(result["requester_id"]),
+                        "requester_login": result["requester_login"],
+                    },
+                )
+
+            print(
+                f"Guard ({mode}) OK: event={result['trigger_event']} "
+                f"label={result['trigger_label'] or 'n/a'} issue=#{result['issue_number']} "
+                f"requester=@{result['requester_login']} (id:{result['requester_id']}) "
+                f"actors={','.join('@' + a for a in result['authorized_actors'])}."
+            )
+            return 0
+        except GuardError as exc:
+            print(f"::error::{exc}", file=sys.stderr)
+            return 1
+        except Exception as exc:
+            print(f"::error::Error inesperado en guard ({type(exc).__name__}: {exc})", file=sys.stderr)
+            return 1
+
+
+    if __name__ == "__main__":
+        sys.exit(main())
+
+concurrency:
+  group: >-
+    issue-to-pr-${{ github.repository_id }}-${{
+      (github.event_name == 'workflow_dispatch' && format('issue-{0}', inputs.issue_number))
+      || (github.event_name == 'issues' && github.event.action == 'labeled' && github.event.label.name == 'agent-ready' && github.event.issue.state == 'open' && github.event.issue.pull_request == null && format('issue-{0}', github.event.issue.number))
+      || format('ignored-{0}', github.run_id)
+    }}
+  cancel-in-progress: false
 
 jobs:
   implement-issue:
     name: Implement issue with OpenCode
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'issues' &&
+        github.event.action == 'labeled' &&
+        github.event.label.name == 'agent-ready' &&
+        github.event.issue.state == 'open' &&
+        github.event.issue.pull_request == null
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: read
       issues: read
+      pull-requests: read
 
     steps:
+      - name: Validate trigger, authorization, integrity and duplicates
+        id: preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GUARD_MODE: "preflight"
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ISSUE_NUMBER: ${{ inputs.issue_number }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          ISSUE_MD_PATH: ${{ runner.temp }}/issue.md
+        run: |
+          set -euo pipefail
+          printf '%s\n' "${ISSUE_GUARD_PY}" | python3 -I -
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,27 +537,6 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-
-      - name: Fetch issue data safely
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ISSUE_NUMBER: ${{ inputs.issue_number }}
-        run: |
-          set -euo pipefail
-
-          if [[ ! "${ISSUE_NUMBER}" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error::issue_number must be a positive integer."
-            exit 1
-          fi
-
-          gh issue view "${ISSUE_NUMBER}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --json number,title,body \
-            > "${RUNNER_TEMP}/issue.json"
-
-          jq -r '
-            "# GitHub Issue #\(.number)\n\n## Title\n\n\(.title)\n\n## Description\n\n\(.body // "")\n"
-          ' "${RUNNER_TEMP}/issue.json" > "${RUNNER_TEMP}/issue.md"
 
       - name: Install OpenCode (pinned version)
         env:
@@ -129,6 +616,7 @@ jobs:
           DEVEXPERT_INFERENCE_API_KEY: ${{ secrets.DEVEXPERT_INFERENCE_API_KEY }}
           OPENCODE_CONFIG: ${{ runner.temp }}/opencode.json
           INFERENCE_MODEL: ${{ vars.INFERENCE_MODEL }}
+          ISSUE_GUARD_PY: ""
         run: |
           set -euo pipefail
 
@@ -191,7 +679,7 @@ jobs:
           overwrite: false
 
       - name: Summarize modified files
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.preflight.outcome == 'success' }}
         run: |
           set -euo pipefail
 
@@ -219,38 +707,33 @@ jobs:
   publish-pr:
     name: Validate patch and publish PR as GitHub App
     needs: implement-issue
-    if: ${{ success() && github.ref == 'refs/heads/main' && github.ref_type == 'branch' }}
+    if: ${{ needs.implement-issue.result == 'success' && github.ref == 'refs/heads/main' && github.ref_type == 'branch' }}
     runs-on: ubuntu-latest
     environment: agent-publisher
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: read
       issues: read
+      pull-requests: read
       id-token: write
       attestations: write
 
     steps:
-      - name: Guard publication branch and inputs
+      - name: Guard publication branch and revalidate trigger, authorization, integrity and duplicates
+        id: issue
         env:
-          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          GH_TOKEN: ${{ github.token }}
+          GUARD_MODE: "publish"
+          REPOSITORY: ${{ github.repository }}
           REPOSITORY_ID: ${{ github.repository_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ISSUE_NUMBER: ${{ inputs.issue_number }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
-
-          if [[ "${GITHUB_REF}" != "refs/heads/main" || "${GITHUB_REF_TYPE}" != "branch" ]]; then
-            echo "::error::Publications are only allowed from refs/heads/main (got ref=${GITHUB_REF}, ref_type=${GITHUB_REF_TYPE})."
-            exit 1
-          fi
-
-          if [[ ! "${ISSUE_NUMBER}" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error::issue_number must be a positive integer."
-            exit 1
-          fi
-
-          if [[ ! "${REPOSITORY_ID}" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error::Invalid repository_id: ${REPOSITORY_ID}"
-            exit 1
-          fi
+          printf '%s\n' "${ISSUE_GUARD_PY}" | python3 -I -
 
       - name: Checkout clean repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -265,35 +748,6 @@ jobs:
             echo "::error::Persisted HTTP credentials were detected in .git/config after checkout."
             exit 1
           fi
-
-      - name: Fetch issue metadata from GitHub
-        id: issue
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ISSUE_NUMBER: ${{ inputs.issue_number }}
-        run: |
-          set -euo pipefail
-
-          gh issue view "${ISSUE_NUMBER}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --json number,title \
-            > "${RUNNER_TEMP}/trusted-issue.json"
-
-          verified_number="$(jq -er '.number' "${RUNNER_TEMP}/trusted-issue.json")"
-          if [[ "${verified_number}" != "${ISSUE_NUMBER}" ]]; then
-            echo "::error::Fetched issue number (${verified_number}) does not match input (${ISSUE_NUMBER})."
-            exit 1
-          fi
-
-          sanitized_title="$(
-            jq -er '.title | gsub("[\\r\\n\\t]+"; " ") | gsub("  +"; " ") | sub("^ "; "") | sub(" $"; "") | .[0:140]' \
-              "${RUNNER_TEMP}/trusted-issue.json"
-          )"
-
-          {
-            echo "number=${verified_number}"
-            echo "title=${sanitized_title}"
-          } >> "${GITHUB_OUTPUT}"
 
       - name: Download patch artifact from this run
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -659,6 +1113,21 @@ jobs:
           print(f"Post-apply staged index verified: {changed_files} file(s).")
           PY
 
+      - name: Revalidate issue integrity and duplicates before pushing branch
+        id: pre-push-check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GUARD_MODE: "pre-push"
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ISSUE_NUMBER: ${{ inputs.issue_number }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "${ISSUE_GUARD_PY}" | python3 -I -
+
       - name: Create scoped GitHub App installation token
         id: app-token
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
@@ -743,6 +1212,21 @@ jobs:
             echo "head_sha=${head_sha}"
           } >> "${GITHUB_OUTPUT}"
 
+      - name: Revalidate issue integrity and duplicates before opening PR
+        id: pre-pr-check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GUARD_MODE: "pre-pr"
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ISSUE_NUMBER: ${{ inputs.issue_number }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "${ISSUE_GUARD_PY}" | python3 -I -
+
       - name: Open Pull Request as GitHub App
         id: create-pr
         env:
@@ -751,7 +1235,7 @@ jobs:
           ISSUE_TITLE: ${{ steps.issue.outputs.title }}
           BRANCH_NAME: ${{ steps.publish-branch.outputs.branch }}
           HEAD_SHA: ${{ steps.publish-branch.outputs.head_sha }}
-          TRIGGER_ACTOR: ${{ github.actor }}
+          TRIGGER_ACTOR: ${{ steps.issue.outputs.requester_login }}
         run: |
           set -euo pipefail
 
@@ -810,8 +1294,16 @@ jobs:
           HEAD_SHA: ${{ steps.create-pr.outputs.head_sha }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          TRIGGER_EVENT: ${{ steps.issue.outputs.trigger_event }}
+          REQUESTER_ID: ${{ steps.issue.outputs.requester_id }}
+          TRIGGER_LABEL: ${{ steps.issue.outputs.trigger_label }}
         run: |
           set -euo pipefail
+
+          if [[ ! "${REQUESTER_ID}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid requester_id for attestation predicate: ${REQUESTER_ID}"
+            exit 1
+          fi
 
           trace_dir="${RUNNER_TEMP}/traceability"
           mkdir -p "${trace_dir}"
@@ -829,22 +1321,62 @@ jobs:
             > "${subject_file}"
 
           # Protected traceability predicate generated exclusively by the publisher job.
-          jq -cS -n \
-            --argjson repository_id "${REPOSITORY_ID}" \
-            --argjson issue_number "${ISSUE_NUMBER}" \
-            --argjson pr_number "${PR_NUMBER}" \
-            --arg head_sha "${HEAD_SHA}" \
-            --argjson run_id "${RUN_ID}" \
-            --argjson run_attempt "${RUN_ATTEMPT}" \
-            '{
-              repository_id: $repository_id,
-              issue_number: $issue_number,
-              pr_number: $pr_number,
-              head_sha: $head_sha,
-              run_id: $run_id,
-              run_attempt: $run_attempt
-            }' \
-            > "${predicate_file}"
+          if [[ "${TRIGGER_EVENT}" == "issues" ]]; then
+            if [[ "${TRIGGER_LABEL}" != "agent-ready" ]]; then
+              echo "::error::Invalid trigger_label '${TRIGGER_LABEL}' for issues attestation predicate."
+              exit 1
+            fi
+            jq -cS -n \
+              --argjson repository_id "${REPOSITORY_ID}" \
+              --argjson issue_number "${ISSUE_NUMBER}" \
+              --argjson pr_number "${PR_NUMBER}" \
+              --arg head_sha "${HEAD_SHA}" \
+              --argjson run_id "${RUN_ID}" \
+              --argjson run_attempt "${RUN_ATTEMPT}" \
+              --arg trigger_event "${TRIGGER_EVENT}" \
+              --argjson requester_id "${REQUESTER_ID}" \
+              --arg trigger_label "${TRIGGER_LABEL}" \
+              '{
+                repository_id: $repository_id,
+                issue_number: $issue_number,
+                pr_number: $pr_number,
+                head_sha: $head_sha,
+                run_id: $run_id,
+                run_attempt: $run_attempt,
+                trigger_event: $trigger_event,
+                requester_id: $requester_id,
+                trigger_label: $trigger_label
+              }' \
+              > "${predicate_file}"
+          elif [[ "${TRIGGER_EVENT}" == "workflow_dispatch" ]]; then
+            if [[ -n "${TRIGGER_LABEL}" ]]; then
+              echo "::error::Unexpected trigger_label '${TRIGGER_LABEL}' for workflow_dispatch attestation predicate."
+              exit 1
+            fi
+            jq -cS -n \
+              --argjson repository_id "${REPOSITORY_ID}" \
+              --argjson issue_number "${ISSUE_NUMBER}" \
+              --argjson pr_number "${PR_NUMBER}" \
+              --arg head_sha "${HEAD_SHA}" \
+              --argjson run_id "${RUN_ID}" \
+              --argjson run_attempt "${RUN_ATTEMPT}" \
+              --arg trigger_event "${TRIGGER_EVENT}" \
+              --argjson requester_id "${REQUESTER_ID}" \
+              '{
+                repository_id: $repository_id,
+                issue_number: $issue_number,
+                pr_number: $pr_number,
+                head_sha: $head_sha,
+                run_id: $run_id,
+                run_attempt: $run_attempt,
+                trigger_event: $trigger_event,
+                requester_id: $requester_id
+              }' \
+              > "${predicate_file}"
+          else
+            echo "::error::Unsupported trigger_event for attestation predicate: ${TRIGGER_EVENT}"
+            exit 1
+          fi
 
           subject_sha256="$(sha256sum "${subject_file}" | awk '{print $1}')"
 
@@ -870,6 +1402,9 @@ jobs:
         env:
           REPOSITORY_ID: ${{ github.repository_id }}
           ISSUE_NUMBER: ${{ steps.issue.outputs.number }}
+          TRIGGER_EVENT: ${{ steps.issue.outputs.trigger_event }}
+          REQUESTER_ID: ${{ steps.issue.outputs.requester_id }}
+          TRIGGER_LABEL: ${{ steps.issue.outputs.trigger_label }}
           BRANCH_NAME: ${{ steps.publish-branch.outputs.branch }}
           HEAD_SHA: ${{ steps.create-pr.outputs.head_sha }}
           PR_NUMBER: ${{ steps.create-pr.outputs.pr_number }}
@@ -886,6 +1421,9 @@ jobs:
             echo "| Campo | Valor |"
             echo "| --- | --- |"
             echo "| \`repository_id\` | \`${REPOSITORY_ID}\` |"
+            echo "| \`trigger_event\` | \`${TRIGGER_EVENT:-n/a}\` |"
+            echo "| \`trigger_label\` | \`${TRIGGER_LABEL:-n/a}\` |"
+            echo "| \`requester_id\` | \`${REQUESTER_ID:-n/a}\` |"
             echo "| \`issue_number\` | \`${ISSUE_NUMBER:-n/a}\` |"
             echo "| \`pr_number\` | \`${PR_NUMBER:-n/a}\` |"
             echo "| \`pr_url\` | ${PR_URL:-n/a} |"
