@@ -687,9 +687,23 @@ func (s *Store) FullRefund(ctx context.Context, orderID, reason, actorID string,
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	order, buyerName, buyerEmail, err := loadRefundOrder(ctx, tx, orderID)
+	if err != nil {
+		return err
+	}
+	if !order.CanFullRefund() {
+		return ErrOrderNotRefundable
+	}
+	if err := s.finishRefund(ctx, tx, order, buyerName, buyerEmail, reason, actorID, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func loadRefundOrder(ctx context.Context, tx *sql.Tx, orderID string) (Order, string, string, error) {
 	var order Order
 	var buyerName, buyerEmail string
-	err = tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 		SELECT o.id, o.order_number, o.user_id, o.edition_id, o.paid_cents, o.refunded_cents, o.status,
 		       u.full_name, u.email
 		FROM orders o
@@ -701,16 +715,15 @@ func (s *Store) FullRefund(ctx context.Context, orderID, reason, actorID string,
 		&buyerName, &buyerEmail,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return ErrOrderNotFound
+		return order, buyerName, buyerEmail, ErrOrderNotFound
 	}
 	if err != nil {
-		return fmt.Errorf("load order for refund: %w", err)
+		return order, buyerName, buyerEmail, fmt.Errorf("load order for refund: %w", err)
 	}
+	return order, buyerName, buyerEmail, nil
+}
 
-	if !order.CanFullRefund() {
-		return ErrOrderNotRefundable
-	}
-
+func (s *Store) finishRefund(ctx context.Context, tx *sql.Tx, order Order, buyerName, buyerEmail, reason, actorID string, now time.Time) error {
 	nowStr := now.UTC().Format(time.RFC3339)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE orders
@@ -771,7 +784,7 @@ func (s *Store) FullRefund(ctx context.Context, orderID, reason, actorID string,
 		return fmt.Errorf("enqueue order.refunded: %w", err)
 	}
 
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) NextOrderNumber(ctx context.Context, now time.Time) (string, error) {

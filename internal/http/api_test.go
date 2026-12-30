@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -24,6 +25,7 @@ import (
 )
 
 type testEnv struct {
+	db     *sql.DB
 	server *httpapi.Server
 	logs   *bytes.Buffer
 }
@@ -67,7 +69,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		Logger:   logger,
 	})
 
-	return &testEnv{server: srv, logs: &logBuf}
+	return &testEnv{db: conn, server: srv, logs: &logBuf}
 }
 
 func (e *testEnv) do(t *testing.T, method, path, token string, body any, headers map[string]string) *httptest.ResponseRecorder {
@@ -159,20 +161,17 @@ func TestHealthCORSAndObservabilityJSONL(t *testing.T) {
 		}
 	})
 
-	t.Run("partial_refunds_endpoint_not_implemented_on_day0", func(t *testing.T) {
-		adminTok, _ := env.login(t, "admin@factory-campus.example")
+	t.Run("unmatched_route_is_logged", func(t *testing.T) {
 		env.logs.Reset()
-		rec := env.do(t, http.MethodPost, "/api/v1/refunds", adminTok, map[string]any{
-			"order_id": "ord_001",
-			"amount":   1000,
-		}, nil)
+		rec := env.do(t, http.MethodPost, "/api/v1/unknown", "", nil, nil)
 		if rec.Code != http.StatusNotFound {
-			t.Fatalf("POST /api/v1/refunds must NOT exist on Día 0 (expected 404), got %d", rec.Code)
+			t.Fatalf("expected 404, got %d", rec.Code)
 		}
-		if !strings.Contains(env.logs.String(), `"route":"/api/v1/refunds"`) {
-			t.Fatalf("expected unmatched 404 JSONL log to record /api/v1/refunds, got: %s", env.logs.String())
+		if !strings.Contains(env.logs.String(), `"route":"/api/v1/unknown"`) {
+			t.Fatalf("expected unmatched 404 JSONL log, got: %s", env.logs.String())
 		}
 	})
+
 }
 
 func TestAuthEndpointsEndToEnd(t *testing.T) {
