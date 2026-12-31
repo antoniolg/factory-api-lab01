@@ -105,8 +105,9 @@ func NewServer(deps Dependencies) *Server {
 	mux.HandleFunc("GET /api/v1/orders/{orderId}", s.requireAuth(s.handleGetOrderDetail))
 	mux.HandleFunc("POST /api/v1/orders/{orderId}/installments/{installmentNumber}/pay", s.requireAuth(s.handlePayInstallment))
 
-	// 25. Día 0 Full Refund only (partial refunds POST /api/v1/refunds reserved for Module 1)
+	// 25. Refunds (full refund preserved; partial refunds with idempotency key)
 	mux.HandleFunc("POST /api/v1/orders/{orderId}/refund", s.requireRoles([]string{auth.RoleAdmin}, s.handleFullRefundOrder))
+	mux.HandleFunc("POST /api/v1/refunds", s.requireRoles([]string{auth.RoleAdmin}, s.handlePartialRefund))
 
 	// 26. Legacy Invoicing
 	mux.HandleFunc("GET /api/v1/orders/{orderId}/invoice", s.requireAuth(s.handleGetOrderInvoice))

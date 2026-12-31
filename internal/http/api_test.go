@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 type testEnv struct {
 	server *httpapi.Server
 	logs   *bytes.Buffer
+	conn   *sql.DB
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -67,7 +69,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		Logger:   logger,
 	})
 
-	return &testEnv{server: srv, logs: &logBuf}
+	return &testEnv{server: srv, logs: &logBuf, conn: conn}
 }
 
 func (e *testEnv) do(t *testing.T, method, path, token string, body any, headers map[string]string) *httptest.ResponseRecorder {
@@ -159,18 +161,15 @@ func TestHealthCORSAndObservabilityJSONL(t *testing.T) {
 		}
 	})
 
-	t.Run("partial_refunds_endpoint_not_implemented_on_day0", func(t *testing.T) {
+	t.Run("partial_refunds_endpoint_validates_body_and_logs_route", func(t *testing.T) {
 		adminTok, _ := env.login(t, "admin@factory-campus.example")
 		env.logs.Reset()
-		rec := env.do(t, http.MethodPost, "/api/v1/refunds", adminTok, map[string]any{
-			"order_id": "ord_001",
-			"amount":   1000,
-		}, nil)
-		if rec.Code != http.StatusNotFound {
-			t.Fatalf("POST /api/v1/refunds must NOT exist on Día 0 (expected 404), got %d", rec.Code)
+		rec := env.do(t, http.MethodPost, "/api/v1/refunds", adminTok, map[string]any{}, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid partial refund body, got %d: %s", rec.Code, rec.Body.String())
 		}
 		if !strings.Contains(env.logs.String(), `"route":"/api/v1/refunds"`) {
-			t.Fatalf("expected unmatched 404 JSONL log to record /api/v1/refunds, got: %s", env.logs.String())
+			t.Fatalf("expected JSONL log to record /api/v1/refunds, got: %s", env.logs.String())
 		}
 	})
 }
@@ -585,6 +584,176 @@ func TestBillingCheckoutInstallmentsRefundAndInvoiceE2E(t *testing.T) {
 		detailRec := env.do(t, http.MethodGet, "/api/v1/orders/ord_004", sofiaTok, nil, nil)
 		if detailRec.Code != http.StatusOK {
 			t.Fatalf("sofia getOrderDetail ord_004 failed: %d", detailRec.Code)
+		}
+	})
+}
+
+func insertHTTPTestPaidOrder(t *testing.T, conn *sql.DB, id, orderNumber, userID, courseID, editionID string, paidCents int64) {
+	t.Helper()
+	ctx := context.Background()
+	now := "2027-02-22T12:00:00Z"
+	if _, err := conn.ExecContext(ctx, `
+		INSERT INTO orders (
+			id, order_number, user_id, course_id, edition_id,
+			payment_plan, subtotal_cents, discount_cents, surcharge_cents,
+			total_cents, paid_cents, refunded_cents, currency, status,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, 'single', ?, 0, 0, ?, ?, 0, 'EUR', 'paid', ?, ?)
+	`, id, orderNumber, userID, courseID, editionID, paidCents, paidCents, paidCents, now, now); err != nil {
+		t.Fatalf("insert HTTP test order %s: %v", id, err)
+	}
+}
+
+func TestPartialRefundEndpointsHTTP(t *testing.T) {
+	env := newTestEnv(t)
+	anaTok, _ := env.login(t, "ana.test@example.com")
+	adminTok, _ := env.login(t, "admin@factory-campus.example")
+
+	if _, err := env.conn.ExecContext(context.Background(), `
+		INSERT INTO users (
+			id, email, password_hash, full_name, role, avatar_initials, is_active, created_at, updated_at
+		)
+		SELECT 'usr_admin_two', 'admin2@factory-campus.example', password_hash,
+		       'Elena Vidal Segunda', 'admin', 'ES', 1, created_at, updated_at
+		FROM users WHERE id = 'usr_admin_campus'
+	`); err != nil {
+		t.Fatalf("insert second admin: %v", err)
+	}
+	admin2Tok, _ := env.login(t, "admin2@factory-campus.example")
+
+	insertHTTPTestPaidOrder(t, env.conn, "ord_http_100", "FC-ORD-2027-1100", "usr_student_ana", "crs_go_backend", "ed_go_2027_q1", 10000)
+	insertHTTPTestPaidOrder(t, env.conn, "ord_http_200", "FC-ORD-2027-1200", "usr_student_sofia", "crs_sql_perf", "ed_sql_2027_q1", 5000)
+
+	t.Run("admin_required", func(t *testing.T) {
+		anon := env.do(t, http.MethodPost, "/api/v1/refunds", "", map[string]any{
+			"order_id":        "ord_http_100",
+			"amount_cents":    3000,
+			"idempotency_key": "auth-key",
+		}, nil)
+		if anon.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 anonymously, got %d", anon.Code)
+		}
+		student := env.do(t, http.MethodPost, "/api/v1/refunds", anaTok, map[string]any{
+			"order_id":        "ord_http_100",
+			"amount_cents":    3000,
+			"idempotency_key": "auth-key",
+		}, nil)
+		if student.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for student, got %d", student.Code)
+		}
+	})
+
+	var firstRefund billing.OrderDetail
+	t.Run("thirty_euros_leaves_seventy_refundable", func(t *testing.T) {
+		rec := env.do(t, http.MethodPost, "/api/v1/refunds", adminTok, map[string]any{
+			"order_id":        "ord_http_100",
+			"amount_cents":    3000,
+			"idempotency_key": "http-key-1",
+			"reason":          "Devolución parcial acordada",
+		}, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &firstRefund); err != nil {
+			t.Fatalf("decode partial refund: %v", err)
+		}
+		if firstRefund.RefundedCents != 3000 || firstRefund.RefundableCents != 7000 || firstRefund.Status != billing.OrderStatusPaid {
+			t.Fatalf("unexpected partial refund: %+v", firstRefund.OrderSummary)
+		}
+	})
+
+	t.Run("same_key_same_amount_by_second_admin_is_idempotent", func(t *testing.T) {
+		rec := env.do(t, http.MethodPost, "/api/v1/refunds", admin2Tok, map[string]any{
+			"order_id":        "ord_http_100",
+			"amount_cents":    3000,
+			"idempotency_key": "http-key-1",
+		}, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 idempotent replay, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var detail billing.OrderDetail
+		_ = json.Unmarshal(rec.Body.Bytes(), &detail)
+		if detail.RefundedCents != 3000 || detail.RefundableCents != 7000 {
+			t.Fatalf("idempotent replay duplicated refund: %+v", detail.OrderSummary)
+		}
+		var count int
+		_ = env.conn.QueryRowContext(context.Background(), `
+			SELECT COUNT(*) FROM refunds WHERE order_id = 'ord_http_100' AND idempotency_key = 'http-key-1'
+		`).Scan(&count)
+		if count != 1 {
+			t.Fatalf("expected 1 refund row, got %d", count)
+		}
+	})
+
+	t.Run("same_key_different_amount_returns_409", func(t *testing.T) {
+		rec := env.do(t, http.MethodPost, "/api/v1/refunds", adminTok, map[string]any{
+			"order_id":        "ord_http_100",
+			"amount_cents":    2000,
+			"idempotency_key": "http-key-1",
+		}, nil)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("expected 409, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var errResp httpapi.ErrorResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &errResp)
+		if errResp.Error.Code != "idempotency_conflict" {
+			t.Fatalf("expected idempotency_conflict, got %q", errResp.Error.Code)
+		}
+	})
+
+	t.Run("invalid_amounts_return_400", func(t *testing.T) {
+		for _, amount := range []int64{-100, 0, 7001} {
+			rec := env.do(t, http.MethodPost, "/api/v1/refunds", adminTok, map[string]any{
+				"order_id":        "ord_http_100",
+				"amount_cents":    amount,
+				"idempotency_key": "invalid-http-amount",
+			}, nil)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("amount %d: expected 400, got %d: %s", amount, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("same_key_usable_on_another_order", func(t *testing.T) {
+		rec := env.do(t, http.MethodPost, "/api/v1/refunds", adminTok, map[string]any{
+			"order_id":        "ord_http_200",
+			"amount_cents":    3000,
+			"idempotency_key": "http-key-1",
+		}, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on different order, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var detail billing.OrderDetail
+		_ = json.Unmarshal(rec.Body.Bytes(), &detail)
+		if detail.RefundedCents != 3000 || detail.RefundableCents != 2000 {
+			t.Fatalf("unexpected state for second order: %+v", detail.OrderSummary)
+		}
+	})
+
+	t.Run("exhausting_remaining_balance_marks_order_refunded", func(t *testing.T) {
+		rec := env.do(t, http.MethodPost, "/api/v1/refunds", adminTok, map[string]any{
+			"order_id":        "ord_http_100",
+			"amount_cents":    7000,
+			"idempotency_key": "http-key-2",
+		}, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var detail billing.OrderDetail
+		_ = json.Unmarshal(rec.Body.Bytes(), &detail)
+		if detail.RefundedCents != 10000 || detail.RefundableCents != 0 || detail.Status != billing.OrderStatusRefunded {
+			t.Fatalf("unexpected exhausted order: %+v", detail.OrderSummary)
+		}
+	})
+
+	t.Run("missing_order_returns_404", func(t *testing.T) {
+		rec := env.do(t, http.MethodPost, "/api/v1/refunds", adminTok, map[string]any{
+			"order_id":        "ord_does_not_exist",
+			"amount_cents":    100,
+			"idempotency_key": "missing-order-key",
+		}, nil)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404, got %d: %s", rec.Code, rec.Body.String())
 		}
 	})
 }
